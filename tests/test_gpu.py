@@ -161,3 +161,72 @@ def test_prepared_matmul(dtype, case):
     args[0].transpose_(0, 1)
     with pytest.raises(RuntimeError, match="metadata/storage"):
         fn()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        {"op": "attention", "shape": [1, 2, 65, 32], "causal": False},
+        {"op": "attention", "shape": [1, 2, 65, 64], "causal": True},
+        {"op": "conv2d", "shape": [1, 8, 15, 13, 16, 1], "stride": 2, "padding": 1},
+        {"op": "conv2d", "shape": [1, 8, 15, 13, 16, 3], "stride": 1, "padding": 1},
+        {"op": "softmax", "shape": [19, 37]},
+        {"op": "softmax", "shape": [4, 1024]},
+    ],
+)
+def test_prepared_attention_conv2d_softmax(dtype, case):
+    case = {**case, "dtype": dtype}
+    args, model = make_inputs(case, "cuda")
+    fn = make_callable(case, args, model, "triton_prepared")
+    expected = oracle(case, args, model)
+    first, second = fn(), fn()
+    assert first.data_ptr() != second.data_ptr()
+    assert compare(first, expected, case["op"], dtype)["passed"]
+    assert compare(second, expected, case["op"], dtype)["passed"]
+    args[0].mul_(0.5)
+    assert compare(fn(), oracle(case, args, model), case["op"], dtype)["passed"]
+    measure(
+        fn,
+        dict(mode="cuda_graph", warmup=3, samples=3, repeats=3),
+        oracle(case, args, model),
+        case,
+    )
+    args[0].data = torch.zeros_like(args[0])
+    with pytest.raises(RuntimeError, match="metadata/storage"):
+        fn()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("n", [1, 7, 35, 65])
+def test_attention_exp2_and_ptx_exp2_edge_shapes(dtype, causal, n):
+    from triton_ops_lab.kernels.attention import attention as triton_attention
+    from triton_ops_lab.references import attention_explicit
+
+    q, k, v = [torch.randn(1, 2, n, 32, device="cuda", dtype=dtype) for _ in range(3)]
+    expected = attention_explicit(q.float(), k.float(), v.float(), causal=causal)
+    dtype_name = str(dtype).removeprefix("torch.")
+    for use_ptx in (False, True):
+        out = triton_attention(q, k, v, causal=causal, use_ptx_exp2=use_ptx)
+        result = compare(out, expected, "attention", dtype_name)
+        assert result["passed"], (use_ptx, causal, n, result)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("shape", [(1, 37), (3, 37), (19, 64), (33, 129), (7, 513)])
+def test_softmax_multirow_and_all_neginf_gpu(dtype, shape):
+    from triton_ops_lab.ops import softmax
+
+    x = torch.randn(shape, device="cuda", dtype=dtype)
+    expected = torch.softmax(x.float(), dim=-1)
+    out = softmax(x, backend="triton")
+    dtype_name = str(dtype).removeprefix("torch.")
+    assert compare(out, expected, "softmax", dtype_name)["passed"]
+    all_neginf = torch.full(shape, -float("inf"), device="cuda", dtype=dtype)
+    out_neginf = softmax(all_neginf, backend="triton")
+    assert torch.isfinite(out_neginf).all() and torch.all(out_neginf == 0)
+

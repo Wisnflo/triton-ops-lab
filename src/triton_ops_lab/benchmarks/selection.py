@@ -70,3 +70,10 @@ def candidates(op, shape, strategy="fixed", budget=8):
         if op == "attention" and shape[-1] == 128:
             options = [c for c in options if c["bm"] * c["bn"] <= 2048]
     return options[:budget]
+
+
+def candidates_for_arch(op, shape, *, arch="sm_86", protocol="cuda_graph", budget=8):
+    """Architecture- & protocol-aware pruned candidate pool (Phase 3 policy-v2)."""
+    from ..policy_v2 import prune_candidates
+
+    return prune_candidates(op, shape, arch=arch, protocol=protocol, budget=budget)

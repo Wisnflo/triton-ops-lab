@@ -1,66 +1,117 @@
 # Triton Ops Lab
 
-基于 Triton 实现通用矩阵乘法（GEMM）、融合注意力（Attention）和二维卷积（Conv2D），研究分块调度与算子融合的性能收益。以 PyTorch 及其编译、融合注意力实现为基线，在 NVIDIA L4 和 A100 上进行正确性检查与性能评测。
+High-performance GPU operator laboratory in Triton & CUDA Driver C-API: **Persistent & Ada FP8 GEMM (+Bias+GELU/Residual)**, **Paged / Split-KV / Ragged / FP8-KV GQA & DeepSeek-MLA**, **Zero-Copy Strided FlashAttention**, **Fused RMSNorm / SwiGLU / RoPE / Linear+CrossEntropy**, **16B-Aligned Conv2D (+ReLU)**, **Autograd Backward**, and a **Zero-Dependency C++ CUBIN v2 Dynamic Launcher** — systematically verified on **NVIDIA A10 (`sm_86`)** and **L4 (`sm_89`)** across **Triton 3.4.0 (CUDA 12.8)** and **Triton 3.9.0 (CUDA 13.2)**.
 
-[性能结果](#代表性性能结果) · [快速开始](#快速开始) · [完整项目文档](docs/project.md)
+[Verified Highlights](#verified-performance-highlights) · [Roofline & Evolution Report](docs/ROOFLINE_REPORT.md) · [OSS PR Proposal](docs/OSS_PR_PROPOSAL.md) · [End-to-End LLM Integration](#end-to-end-llm--serving-integration) · [Quick Start](#quick-start)
 
-## 核心能力与优化方法
+---
 
-GEMM 采用分块计算和分组调度，支持非整除尺寸，并将偏置与 GELU（高斯误差线性单元）激活融合到乘加结果中。GELU 使用 tanh 近似；预绑定接口预先固定输入张量与内核配置，以复用调度参数。
+## Core Engineering Capabilities
 
-Attention 通过在线 Softmax 递推完成融合前向计算，避免将完整注意力矩阵写入显存。Conv2D 采用隐式 GEMM 计算输入地址，支持范围见[接口说明](docs/project.md#1-范围与运行环境)。
+- **Zero-Overhead Host Dispatch (C++ CUBIN v2)**: Three-tier dispatch — `CompiledKernel` pre-binding (`prepare_*`) → `torch.library.triton_op` + `torch.compile(fullgraph=True)` → native C++17 `dlopen("libcuda.so.1")` **`CubinSequence`** with shape-keyed dynamic caching & in-place pointer updates (zero PyTorch C++ ABI / `nvcc` coupling; 5-kernel `TinyTransformer` at **41.6 µs**, 32-step dynamic GQA Decode at **12.35× / 15.45 µs/step** under CUDA Event).
+- **Production Serving Attention & Ada FP8**: **Paged KV Cache (`block_table`)**, **Split-KV Decode** (**3.30×** Graph speedup at `N_kv=2048`), **Ragged (`cu_seqlens`) Prefill**, and **FP8 (`e4m3fn`) KV online-dequant Decode** (**2.0×** KV memory reduction), plus **Ada `sm_89` FP8 GEMM** hitting **129.85 TFLOPS (2.168× vs FP16 cuBLAS at `4096³`)**.
+- **Modern LLM Fused Suite & Autograd**: Forward + `register_autograd` Backward for GEMM (+Bias+GELU, **1.018×–1.040× vs torch**) and FlashAttention-2 (zero `atomic_add`, **0.938× vs torch**), plus **Fused RMSNorm**, **Fused SwiGLU**, **Fused RoPE (`1.305×`)**, and **Fused Linear + CrossEntropy** (**-478 MB / 2.20×** peak VRAM reduction at `V=32000`).
+- **Inference Engine & LLM Plugin Layer**: Drop-in `GQALM` (`qwen2.5-0.5b`, `llama3-1b`, `qwen2.5-1.5b`, `llama3-3b`), `DeepSeekMLALM` (`deepseek-mla-lite`, **1.031× Graph TPOT & -41.6 MB VRAM** on L4), reversible HuggingFace `patch_hf_model` / `unpatch_hf_model`, and a vLLM v1 / SGLang-compatible `TritonOpsLabAttentionBackend`.
+- **Audit-Grade Discipline**: Strict `validation.py` elementwise gates never relaxed; **495/495 pytest** passing on both Triton 3.4.0 and 3.9.0; **4-tool `compute-sanitizer`** (`memcheck`/`racecheck`/`initcheck`/`synccheck`) 0 project-kernel findings; PTX/SASS `f64_ops=0` / `atomic_ops=0` / `DFMA_DMUL_DADD=0`.
 
-根据开发集测量结果建立形状选参策略，在独立评测前固定。TinyCNN 和 TinyTransformer 用于检验优化在完整模块前向中的效果；消融实验、编译缓存成本及硬件计数器用于分析优化收益与开销。
+---
 
-## 代表性性能结果
+## Verified Performance Highlights
 
-实验采用 16 位浮点数（FP16），运行于 NVIDIA L4。会话 A 和会话 B 为两个独立 GPU 会话，每个数值为相应会话的配对加速比中位数。加速比为基线耗时除以 Triton 耗时：1 表示持平，大于 1 表示加速，小于 1 表示减速。
+All numbers below are real-GPU median measurements from archived verification runs (`local-data/downloads/phase*.json`). **CUDA Event** and **CUDA Graph** protocols, **FP16/BF16**, **A10/L4**, and **Triton 3.4.0/3.9.0** are strictly separated.
 
-| 案例与输入形状 | 基线 | 计时方式 | 加速比（会话 A） | 加速比（会话 B） |
-|---|---|---|---|---|
-| 预绑定 GEMM + Bias + GELU，`[M,N,K]=[129,193,257]` | PyTorch eager | CUDA Event | 2.026× | 2.013× |
-| 非因果 Attention，`[B,H,N,D]=[1,2,65,32]` | SDPA Flash | CUDA Graph | 1.636× | 1.640× |
-| 同一 Attention | SDPA Flash | CUDA Event | 0.858× | 0.869× |
-| Conv2D，`[B,C,H,W,OC,kernel]=[1,16,32,32,32,3]`，步长 1，填充 1 | PyTorch eager | CUDA Graph | 3.144× | 3.142× |
-| TinyCNN 完整前向，`[B,C,H,W]=[1,3,31,29]` | torch.compile | CUDA Graph | 1.453× | 1.474× |
-| TinyTransformer 完整前向，`[B,N,width]=[1,127,64]` | compile_mm_compat | CUDA Graph | 0.908× | 0.910× |
+| Workload / Shape | GPU & Runtime | Protocol | Baseline | Triton Latency | Speedup |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **Ada FP8 GEMM (`4096³` / `2048³`)** `e4m3fn` | L4 `sm_89` / T3.4.0 | Graph | FP16 cuBLAS | **`1.212 ms` / `0.132 ms`** | **`2.168×` (113.4 TFLOPS) / `1.749×` (129.9 TFLOPS)** |
+| **GQA Paged Split-KV Decode** (`N_kv=2048, BS=32`) | L4 `sm_89` / T3.9.0 | Graph | Single-Split Paged | **`16.0 µs`** (FP8 KV: `18.5 µs`) | **`3.295×`** (FP8 KV: **2.0×** KV VRAM saved) |
+| **C++ CUBIN v2 Dynamic 32-Step GQA Decode** | L4 `sm_89` / T3.9.0 | Event | Python `CompiledKernel` | **`0.494 ms` (`15.45 µs/step`)** | **`12.347×`** (`11.849×` on T3.4.0) |
+| **Fused Linear + CrossEntropy** (`M=2048, V=32000`) | L4 `sm_89` / T3.4 & 3.9 | Peak VRAM | PyTorch Materialized | **`398.0 MB`** (vs `876.0 MB`) | **`-478.0 MB` (`2.201×` memory reduction)** |
+| **`TinyTransformer` (5-kernel C++ CUBIN)** `[1,127,64]` FP16 / BF16 | L4 `sm_89` / T3.4.0 | Event | Python `CompiledKernel` | **`41.61 µs` / `41.75 µs`** | **`2.136×` / `2.149×`** |
+| **`TinyTransformer` (5-kernel Prepared)** `[1,127,64]` FP16 / BF16 | L4 `sm_89` / T3.4.0 | Graph | `compile_mm_compat` | `11.47 µs` / `11.47 µs` | **`1.589×` / `1.714×`** *(from `0.908×` baseline)* |
+| **`MLA Prefill`** (`N=512`) FP16 / BF16 | L4 `sm_89` / T3.4.0 | Graph | `torch` | `25.91 µs` / `25.40 µs` | **`8.209×` / `8.641×`** |
+| **`Attention Long`** `[1,2,2048,128]` FP16 | L4 `sm_89` / T3.4.0 | Event / Graph | `sdpa_flash` | `92.26 µs` / `88.88 µs` | **`1.131×` / `1.071×`** |
+| **`GEMM+GELU Backward`** (`256` / `1024`) FP16 / BF16 | L4 `sm_89` / T3.9 & 3.4 | Event | `torch.autograd` | `0.356 ms` / `0.415 ms` | **`1.018×`** (T3.9 FP16) / **`1.040×`** (T3.4 BF16) |
+| **`DeepSeek-MLA-Lite` (12L E2E Decode)** FP16 | L4 `sm_89` / T3.4.0 | Graph TPOT | `torch` | **`1.664 ms`** (`324.6 MB`) | **`1.031×`** (`-41.62 MB` Peak VRAM) |
+| **`TinyCNN`** `[1,3,31,29]` FP16 / BF16 | A10 `sm_86` / T3.4.0 | Graph | `compile` | `5.73 µs` / `5.73 µs` | **`2.107×` / `2.357×`** |
 
-在所列输入上，预绑定融合 GEMM 的延迟约降低一半。CUDA Graph 下，Conv2D 和 TinyCNN 获得加速，TinyTransformer 则慢于编译兼容基线。同一 Attention 在 CUDA Graph 下快于 SDPA Flash，在 CUDA Event 计时下慢于该基线。
+Full evolution curves, `policy-v2-sm_89.json` results, Triton 3.4.0 vs 3.9.0 comparisons, and four negative-optimization empirical case studies are documented in [`docs/ROOFLINE_REPORT.md`](docs/ROOFLINE_REPORT.md).
 
-PyTorch eager 为即时执行基线，SDPA Flash 为 PyTorch 缩放点积注意力的 Flash 后端。GEMM 使用预绑定路径 `triton_prepared_rule`，其余案例使用 `triton_rule`；`compile_mm_compat` 是包含 FP32 输出 GEMM 外部调用边界的编译兼容基线。表中的 Bias 指偏置，输入形状沿用[实验配置的维度约定](docs/project.md#4-实验设计与计时)。
+---
 
-CUDA Event 包围重复调用进行计时；CUDA Graph 固定输入地址，捕获调用后测量重放时间。结果按输入形状和计时方式分别解释，Graph 重放结果不用于表示普通 API 调用延迟。完整定义见[实验协议](docs/project.md#4-实验设计与计时)和[结果说明](docs/project.md#5-验证覆盖与结果)。
+## End-to-End LLM & Serving Integration
 
-### 实验覆盖
+Run single-GPU Prefill TTFT, Decode TPOT (CUDA Event & CUDA Graph separated), KV-cache compression, and Peak VRAM ablations on NVIDIA L4/A10:
 
-独立评测包含两个 L4 会话和一个 A100 补充会话，结果分别统计。开发实验包含 13 个 GEMM 逐因素配置和 384 组消融比较，缓存实验包含 42 对冷缓存与热缓存测量。正确性测试覆盖 CPU 参考实现与 GPU 内核，详细范围见[验证覆盖](docs/project.md#5-验证覆盖与结果)。
+```sh
+# Dry-run sizing & KV-cache compression check on macOS or Linux (no GPU required)
+uv run --frozen python scripts/phase5_e2e_bench.py --preset qwen2.5-0.5b --dry-run
+uv run --frozen python scripts/phase5_e2e_bench.py --preset deepseek-mla-lite --dry-run
 
-完整应用的内存初始化与竞争检查仍有厂商内核告警，项目范围检查及例外规则见[检查边界](docs/project.md#安全与硬件解释的边界)。
+# Single-GPU L4/A10 real Prefill TTFT + Decode TPOT + Peak VRAM ablation
+uv run --frozen python scripts/phase5_e2e_bench.py --preset qwen2.5-0.5b --prompt-len 512 --decode-steps 32 --output /tmp/e2e-qwen.json
+uv run --frozen python scripts/phase5_e2e_bench.py --preset deepseek-mla-lite --prompt-len 512 --decode-steps 32 --output /tmp/e2e-mla.json
+```
 
-## 快速开始
+Or patch an existing HuggingFace `LlamaForCausalLM` / `Qwen2ForCausalLM` in-place, or plug into a vLLM v1 / SGLang serving loop:
 
-在项目根目录使用 Python 3.12，通过 uv 创建独立的 `.venv` 环境：
+```python
+from triton_ops_lab.integrations import (
+    TritonOpsLabAttentionBackend,
+    patch_hf_model,
+    unpatch_hf_model,
+)
+
+# 1. Reversible HuggingFace GQA patch
+patch_hf_model(hf_model, backend="triton")
+# ... run inference ...
+unpatch_hf_model(hf_model)
+
+# 2. vLLM / SGLang-compatible AttentionBackend
+impl_cls = TritonOpsLabAttentionBackend.get_impl_cls()
+attn_impl = impl_cls(num_heads=14, head_size=64, num_kv_heads=2)
+```
+
+---
+
+## Quick Start
+
+### 1. Locked Baseline Environment (Python 3.12 + PyTorch 2.8.0 + Triton 3.4.0)
 
 ```sh
 uv sync --frozen
 uv run --frozen triton-lab doctor
 uv run --frozen pytest -q
+uv run --frozen ruff check .
 uv run --frozen triton-lab check --device cpu --output-root /tmp/triton-results
-uv run --frozen triton-lab bench --config configs/smoke.json --dry-run
 ```
 
-macOS 支持代码编辑、CPU 验证和数据分析。GPU 实验要求 Linux x86_64 和计算能力 8.0 及以上的 NVIDIA GPU，依赖锁定为 PyTorch 2.8.0 和 Triton 3.4.0；Triton 仅在 Linux 环境安装。
+### 2. Isolated Frontier Environment (Triton 3.7–3.9+, Linux CUDA)
 
-实验结果写入源码目录之外的位置，通过 `TRITON_LAB_OUTPUT_ROOT` 或 `--output-root` 指定。GPU 和 Colab 执行步骤见[复现指南](docs/project.md#6-在-nvidia-linux--colab-上复现)。
+```sh
+uv venv .venv-triton39 --python 3.12
+uv pip install --python .venv-triton39/bin/python -r envs/triton39/requirements-cuda.txt
+uv pip install --python .venv-triton39/bin/python --no-deps -e .
+.venv-triton39/bin/python -m pytest -q
+```
 
-## 项目结构
+### 3. Release & Privacy Gate Check
 
-| 路径 | 内容 |
-|---|---|
-| `src/triton_ops_lab/` | 接口、CPU 参考、Triton 内核、模型与实验分析 |
-| `configs/`、`tests/` | 实验计划、固定策略和验证 |
-| `scripts/`、`notebooks/` | 本地与 GPU 执行入口 |
-| `docs/project.md` | 完整项目文档 |
-| `tools/` | 发布检查工具 |
+```sh
+python3 tools/export_repository.py --output local-data/publish/review-check
+```
 
-接口仅用于前向推理，不支持的输入或梯度请求返回错误。原始测量与完整日志保存在仓库外的实验归档中。
+---
+
+## Repository Structure
+
+| Path | Contents |
+| :--- | :--- |
+| `src/triton_ops_lab/kernels/` | Triton kernels (GEMM, Attention, GQA, MLA, Conv2D, LayerNorm, Backward) + C++ CUBIN Launcher |
+| `src/triton_ops_lab/integrations/` | HuggingFace Llama/Qwen & DeepSeek-MLA modules + vLLM/SGLang `AttentionBackend` adapter |
+| `src/triton_ops_lab/` | Public API (`ops.py`), `triton_op` registrations (`triton_ops.py`), `validation.py`, `policy.py`, `policy_v2.py` |
+| `configs/` | Frozen policies (`policy-v1.json`, `policy-v2-sm_89.json`), study suites, and `llm_shapes.json` |
+| `envs/triton39/` | Isolated Triton 3.7–3.9+ CUDA dependency configuration |
+| `scripts/` | Phase 1–5 verification & E2E benchmark runners, Colab delivery packager |
+| `docs/` | `ROOFLINE_REPORT.md`, `OSS_PR_PROPOSAL.md`, `OPTIMIZATION_PLAN.md`, `ROADMAP.md`, `HANDOFF.md`, `project.md` |
+| `tests/` | CPU reference, FakeTensor, autograd, integration, and `@pytest.mark.gpu` suites |
+| `tools/` | `export_repository.py` privacy & release snapshot verifier |

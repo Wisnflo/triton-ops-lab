@@ -1,0 +1,49 @@
+{
+  "name": "llm-transformer-blocks-v1",
+  "seed": 2026,
+  "description": "Real LLM-scale Transformer block benchmarks (H=8/16, D_head=64) outside the 2us launch floor.",
+  "cases": [
+    {
+      "id": "llm-512x512-h8-fp16",
+      "op": "transformer",
+      "shape": [1, 512, 512],
+      "heads": 8,
+      "dtype": "float16"
+    },
+    {
+      "id": "llm-512x512-h8-bf16",
+      "op": "transformer",
+      "shape": [1, 512, 512],
+      "heads": 8,
+      "dtype": "bfloat16"
+    },
+    {
+      "id": "llm-1024x512-h8-fp16",
+      "op": "transformer",
+      "shape": [1, 1024, 512],
+      "heads": 8,
+      "dtype": "float16"
+    },
+    {
+      "id": "llm-1024x512-h8-bf16",
+      "op": "transformer",
+      "shape": [1, 1024, 512],
+      "heads": 8,
+      "dtype": "bfloat16"
+    },
+    {
+      "id": "llm-2048x1024-h16-fp16",
+      "op": "transformer",
+      "shape": [1, 2048, 1024],
+      "heads": 16,
+      "dtype": "float16"
+    },
+    {
+      "id": "llm-2048x1024-h16-bf16",
+      "op": "transformer",
+      "shape": [1, 2048, 1024],
+      "heads": 16,
+      "dtype": "bfloat16"
+    }
+  ]
+}
