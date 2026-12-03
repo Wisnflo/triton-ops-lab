@@ -31,7 +31,8 @@ def test_case_cache_does_not_exhaust_shared_code_limit(fx_backend):
 
 def test_graph_break_cannot_be_reported_as_compiled(fx_backend):
     def breaks(x):
-        return x + x.sum().item()
+        torch._dynamo.graph_break()
+        return x + 1
 
     fn = compile_strict(breaks)
     with pytest.raises(torch._dynamo.exc.Unsupported):

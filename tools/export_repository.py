@@ -18,7 +18,7 @@ ROOT_FILES = {
     "LICENSE",
     "NOTICE",
 }
-SOURCE_DIRS = {"src", "scripts", "tests", "configs", "docs", "notebooks", "tools", ".github"}
+SOURCE_DIRS = {"src", "scripts", "tests", "configs", "docs", "envs", "notebooks", "tools", ".github"}
 PRIVATE_SUFFIXES = {
     ".zip",
     ".bundle",

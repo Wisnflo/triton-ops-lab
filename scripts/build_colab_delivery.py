@@ -137,6 +137,127 @@ print('RESOURCE_AUDIT_COMPLETE; inspect individual tool statuses before claiming
             "L4. Exact uv environment. Development shapes only; no performance measurement. "
             "Missing tools/permissions are not passes. Download evidence before runtime deletion.\n",
         ]
+    if suite == "phase1-verify":
+        source = """assert json.loads((OUTPUT/'cuda-correctness.status.json').read_text())['returncode']==0
+assert json.loads((OUTPUT/'gpu-tests.status.json').read_text())['returncode']==0
+run('phase1-verify',['uv','run','--frozen','python','scripts/phase1_verify.py'],allowed=(0,1),stream=True)
+print('PHASE1_VERIFY_COMPLETE; inspect phase1-verification-summary.json')
+"""
+        compile(source, "phase1-verify-cell", "exec")
+        cells[-1]["source"] = source.splitlines(True)
+        cells[0]["source"] = [
+            f"# Triton Phase 1 verification (L4/A100) · {commit[:7]}\n",
+            "Locked PyTorch 2.8.0 + Triton 3.4.0. Runs correctness gates, PTX/SASS audit "
+            "(MUFU.EX2 / MUFU.TANH / LDG.128 / zero FP64), exp2 A/B, Event & Graph paired "
+            "benchmarks, and compute-sanitizer. Download evidence before runtime deletion.\n",
+        ]
+    if suite == "phase2-verify":
+        source = """assert json.loads((OUTPUT/'cuda-correctness.status.json').read_text())['returncode']==0
+assert json.loads((OUTPUT/'gpu-tests.status.json').read_text())['returncode']==0
+run('phase2-verify',['uv','run','--frozen','python','scripts/phase2_verify.py'],allowed=(0,1),stream=True)
+print('PHASE2_VERIFY_COMPLETE; inspect phase2-verification-summary.json')
+"""
+        compile(source, "phase2-verify-cell", "exec")
+        cells[-1]["source"] = source.splitlines(True)
+        cells[0]["source"] = [
+            f"# Triton Phase 2 verification (A10/L4/A100) · {commit[:7]}\n",
+            "Locked PyTorch 2.8.0 + Triton 3.4.0. Runs correctness gates, PTX/SASS audit "
+            "(LDG.128 / STG.128 / zero K-loop div / zero FP64), Split-KV & FA4 tau=8.0 A/B, "
+            "Split-K GEMM A/B, Conv2D 1x1/3x3/NHWC/ReLU & TinyCNN Event/Graph paired benchmarks, "
+            "and compute-sanitizer. Download evidence before runtime deletion.\n",
+        ]
+    if suite == "phase3-verify":
+        source = """assert json.loads((OUTPUT/'cuda-correctness.status.json').read_text())['returncode']==0
+assert json.loads((OUTPUT/'gpu-tests.status.json').read_text())['returncode']==0
+run('phase3-verify',['uv','run','--frozen','python','scripts/phase3_verify.py','--full-sanitizer'],allowed=(0,1),stream=True)
+print('PHASE3_VERIFY_COMPLETE; inspect phase3-verification-summary.json')
+"""
+        compile(source, "phase3-verify-cell", "exec")
+        cells[-1]["source"] = source.splitlines(True)
+        cells[0]["source"] = [
+            f"# Triton Phase 3 verification & 3.4.0 seal (A10/L4/A100) · {commit[:7]}\n",
+            "Locked PyTorch 2.8.0 + Triton 3.4.0. Runs correctness gates, PTX/SASS audit "
+            "(f64_ops=0 / LDG.128 / MUFU.RSQ / MUFU.EX2 / MUFU.TANH), Strided Attention, "
+            "TinyTransformer & TinyCNN FP16/BF16 Event & Graph paired benchmarks, "
+            "torch.library.triton_op fullgraph=True + CUDA Graph verification, policy-v2 arch "
+            "pruning checks, and --full-sanitizer (memcheck/racecheck/initcheck/synccheck). "
+            "Download evidence before runtime deletion.\n",
+        ]
+    if suite == "phase35-verify":
+        source = """assert json.loads((OUTPUT/'cuda-correctness.status.json').read_text())['returncode']==0
+assert json.loads((OUTPUT/'gpu-tests.status.json').read_text())['returncode']==0
+run('phase35-verify',['uv','run','--frozen','python','scripts/phase35_verify.py'],allowed=(0,1),stream=True)
+print('PHASE35_VERIFY_COMPLETE; inspect phase35-verification-summary.json')
+"""
+        compile(source, "phase35-verify-cell", "exec")
+        cells[-1]["source"] = source.splitlines(True)
+        cells[0]["source"] = [
+            f"# Triton Phase 3.5 deep performance sprint (A10/L4/A100) · {commit[:7]}\n",
+            "Locked PyTorch 2.8.0 + Triton 3.4.0. Runs attn-long large-tile & prescale/transpose-K/"
+            "eviction A/B, live A10 policy-v2-sm_86 freeze & gemm-square check, TinyTransformer "
+            "7->5 kernel ablation, real LLM-scale E2E benchmarks, SASS audit, and memcheck. "
+            "Download evidence before runtime deletion.\n",
+        ]
+    if suite == "phase4-verify":
+        source = """assert json.loads((OUTPUT/'cuda-correctness.status.json').read_text())['returncode']==0
+assert json.loads((OUTPUT/'gpu-tests.status.json').read_text())['returncode']==0
+run('phase4-verify-triton340',['uv','run','--frozen','python','scripts/phase4_verify.py','--tag','triton340','--skip-sanitizer'],allowed=(0,1),stream=True)
+run('setup-triton39-venv',['uv','venv','/content/venv-triton39','--python','3.12'])
+run('install-triton39',['uv','pip','install','--python','/content/venv-triton39/bin/python','-r','envs/triton39/requirements-cuda.txt'])
+run('install-editable-triton39',['uv','pip','install','--python','/content/venv-triton39/bin/python','--no-deps','-e','.'])
+base_jsons=sorted(OUTPUT.glob('*/phase4-verification-summary-triton340.json'))
+cmd=['/content/venv-triton39/bin/python','scripts/phase4_verify.py','--tag','triton39']
+if base_jsons:
+    cmd+=['--compare-baseline',str(base_jsons[-1])]
+run('phase4-verify-triton39',cmd,allowed=(0,1),stream=True)
+print('PHASE4_VERIFY_COMPLETE; inspect phase4-verification-summary-triton340.json & triton39.json')
+"""
+        compile(source, "phase4-verify-cell", "exec")
+        cells[-1]["source"] = source.splitlines(True)
+        cells[0]["source"] = [
+            f"# Triton Phase 4 verification: Dual-Env (3.4.0 vs 3.7-3.9+) + C++ CUBIN Launcher + Backward/GQA/MLA · {commit[:7]}\n",
+            "Runs sealed Triton 3.4.0 baseline and isolated envs/triton39 frontier env on the same GPU. "
+            "Covers C++ CUBIN Launcher vs Python Event A/B, GEMM & FlashAttention-2 Backward, "
+            "GQA & MLA (Prefill/Decode), SASS audit (f64_ops=0/spills=0), and compute-sanitizer memcheck. "
+            "Download evidence before runtime deletion.\n",
+        ]
+    if suite == "phase5-e2e":
+        source = """assert json.loads((OUTPUT/'cuda-correctness.status.json').read_text())['returncode']==0
+assert json.loads((OUTPUT/'gpu-tests.status.json').read_text())['returncode']==0
+for preset in ('qwen2.5-0.5b', 'deepseek-mla-lite'):
+    out_json = OUTPUT / f'phase5-e2e-{preset}.json'
+    run('phase5-e2e-'+preset,['uv','run','--frozen','python','scripts/phase5_e2e_bench.py','--preset',preset,'--prompt-len','512','--decode-steps','32','--output',str(out_json)],allowed=(0,1),stream=True)
+print('PHASE5_E2E_COMPLETE; inspect phase5-e2e-*.json')
+"""
+        compile(source, "phase5-e2e-cell", "exec")
+        cells[-1]["source"] = source.splitlines(True)
+        cells[0]["source"] = [
+            f"# Triton Phase 5 E2E LLM Prefill TTFT & Decode TPOT Benchmark · {commit[:7]}\n",
+            "Single L4/A10 real-architecture ablation (Qwen2.5-0.5B GQA & DeepSeek-MLA-Lite) "
+            "with pre-timing parity gates, Event/Graph separation, C++ CUBIN decode A/B, and Peak VRAM tracking.\n",
+        ]
+    if suite == "phase6-sota":
+        source = """assert json.loads((OUTPUT/'cuda-correctness.status.json').read_text())['returncode']==0
+assert json.loads((OUTPUT/'gpu-tests.status.json').read_text())['returncode']==0
+for preset in ('qwen2.5-0.5b', 'deepseek-mla-lite'):
+    out_json = OUTPUT / f'phase5-e2e-{preset}.json'
+    run('phase5-e2e-'+preset,['uv','run','--frozen','python','scripts/phase5_e2e_bench.py','--preset',preset,'--prompt-len','512','--decode-steps','32','--output',str(out_json)],allowed=(0,1),stream=True)
+run('phase6-sota-triton340',['uv','run','--frozen','python','scripts/phase6_sota_verify.py','--tag','triton340','--skip-sanitizer'],allowed=(0,1),stream=True)
+run('setup-triton39-venv',['uv','venv','/content/venv-triton39','--python','3.12'])
+run('install-triton39',['uv','pip','install','--python','/content/venv-triton39/bin/python','-r','envs/triton39/requirements-cuda.txt'])
+run('install-editable-triton39',['uv','pip','install','--python','/content/venv-triton39/bin/python','--no-deps','-e','.'])
+run('phase6-sota-triton39',['/content/venv-triton39/bin/python','scripts/phase6_sota_verify.py','--tag','triton39'],allowed=(0,1),stream=True)
+print('PHASE6_SOTA_COMPLETE; inspect phase5-e2e-*.json & phase6-sota-summary-*.json')
+"""
+        compile(source, "phase6-sota-cell", "exec")
+        cells[-1]["source"] = source.splitlines(True)
+        cells[0]["source"] = [
+            f"# Triton Phase 6 SOTA Frontier Push + Phase 5 E2E (Colab L4/A10) · {commit[:7]}\n",
+            "One-shot verification of Phase 5 E2E (Qwen2.5-0.5B & DeepSeek-MLA-Lite) + Phase 6 all 4 SOTA tracks "
+            "(Paged/Split-KV/Ragged/FP8 KV Serving Attention, Large-Tile Attn Bwd & Fused dGELU+dBias, "
+            "Persistent+FP8 GEMM & Liger-level RMSNorm/SwiGLU/RoPE/FusedLinearCE, C++ CUBIN Launcher v2 Dynamic Decode, "
+            "PTX/SASS f64_ops=0 & compute-sanitizer memcheck). Download evidence before runtime deletion.\n",
+        ]
     if suite in {
         "study-development",
         "study-evaluation",
@@ -229,6 +350,13 @@ if __name__ == "__main__":
             "mm-compat",
             "gemm-tune",
             "gpu-resource",
+            "phase1-verify",
+            "phase2-verify",
+            "phase3-verify",
+            "phase35-verify",
+            "phase4-verify",
+            "phase5-e2e",
+            "phase6-sota",
             "study-development",
             "study-evaluation",
             "study-replication",

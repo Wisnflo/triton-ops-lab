@@ -4,7 +4,7 @@ import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from .. import ops, references
-from ..models import TinyCNN, TinyTransformer
+from ..models import TinyCNN, TinyTransformer, prepare_tiny_cnn, prepare_tiny_transformer
 from ..policy import FrozenPolicy
 from ..artifacts import project_root
 from .compilation import compile_strict
@@ -41,7 +41,11 @@ def make_inputs(case, device="cpu", dtype=None, seed=0):
         # fork_rng keeps weight construction reproducible without changing caller RNG.
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(seed)
-            model = TinyTransformer(width=s[-1]) if op == "transformer" else TinyCNN(channels=s[1])
+            if op == "transformer":
+                heads = case.get("heads", 2 if s[-1] <= 256 else s[-1] // 64)
+                model = TinyTransformer(width=s[-1], heads=heads)
+            else:
+                model = TinyCNN(channels=s[1])
         model = model.to(device=device, dtype=dtype).eval()
         args = (rand(s),)
     return args, model
@@ -51,8 +55,10 @@ def applicable(case, backend):
     op = case["op"]
     if backend in GEMM_ABLATIONS:
         return op == "matmul"
+    if backend == "triton_prepared_rule":
+        return op in {"matmul", "attention", "conv2d", "transformer", "cnn"}
     if backend in PREPARED_RULE_BACKENDS:
-        return op == "matmul"
+        return op in {"matmul", "attention", "conv2d"}
     if backend in RULE_BACKENDS:
         return op in (
             {"matmul", "attention", "conv2d", "transformer", "cnn"}
@@ -61,10 +67,12 @@ def applicable(case, backend):
         )
     if backend.startswith("sdpa_"):
         return op == "attention"
-    if backend in {"triton_basic", "triton_grouped", "triton_fused"}:
+    if backend in {"triton_basic", "triton_grouped", "triton_fused", "triton_splitk"}:
         return op == "matmul"
-    if backend in {"triton_prepared", "triton_prepared_search"} | PREPARED_RULE_BACKENDS:
-        return op == "matmul"
+    if backend == "triton_prepared":
+        return op in {"matmul", "attention", "conv2d", "softmax", "transformer", "cnn"}
+    if backend == "triton_prepared_search":
+        return op in {"matmul", "attention", "conv2d"}
     if backend in {"triton_search", "triton_pruned"}:
         return op in {"matmul", "attention", "conv2d"}
     return True
@@ -85,7 +93,25 @@ def make_callable(case, args, model, backend, config=None, policy=None):
         elif config is None:
             config = policy.choose(case)
     if backend in {"triton_prepared", "triton_prepared_search"} | PREPARED_RULE_BACKENDS:
-        return ops.prepare_matmul(*args, activation=case.get("activation"), config=config)
+        if op == "matmul":
+            return ops.prepare_matmul(*args, activation=case.get("activation"), config=config)
+        if op == "attention":
+            return ops.prepare_attention(*args, causal=case.get("causal", False), config=config)
+        if op == "conv2d":
+            return ops.prepare_conv2d(
+                *args,
+                stride=case.get("stride", 1),
+                padding=case.get("padding", 0),
+                activation=case.get("activation"),
+                config=config,
+            )
+        if op == "softmax":
+            return ops.prepare_softmax(*args)
+        if op == "transformer":
+            return prepare_tiny_transformer(model, *args, plan=plan)
+        if op == "cnn":
+            return prepare_tiny_cnn(model, *args, plan=plan)
+        raise ValueError(f"Prepared backend does not support operator: {op}")
     dispatch = (
         "triton"
         if backend.startswith("triton_")
@@ -97,7 +123,7 @@ def make_callable(case, args, model, backend, config=None, policy=None):
     )
     variant = (
         backend.removeprefix("triton_")
-        if backend in {"triton_basic", "triton_grouped", "triton_fused"}
+        if backend in {"triton_basic", "triton_grouped", "triton_fused", "triton_splitk"}
         else "fused"
     )
     forced = {
@@ -126,6 +152,7 @@ def make_callable(case, args, model, backend, config=None, policy=None):
                     *args,
                     stride=case.get("stride", 1),
                     padding=case.get("padding", 0),
+                    activation=case.get("activation"),
                     backend=dispatch,
                     config=config,
                 )
