@@ -49,6 +49,7 @@ class AttentionMetadata:
     kv_scale: torch.Tensor | float | None = None
     k_rope_scale: torch.Tensor | float | None = None
     split_kv: str | int | bool = "auto"
+    window_size: int | None = None
 
 
 def prepare_gqa_decode_cpp(
@@ -204,6 +205,7 @@ class TritonOpsLabAttentionImpl:
                 meta.cu_seqlens_k,
                 max_seqlen_q=meta.max_seqlen_q,
                 causal=meta.causal,
+                window_size=meta.window_size,
                 backend="triton" if chosen_backend == "triton_op" else chosen_backend,
                 config=self.config if chosen_backend == "triton" else None,
             )
@@ -256,6 +258,7 @@ class TritonOpsLabAttentionImpl:
                 v_scale=meta.v_scale,
                 scale=eff_scale,
                 split_kv=meta.split_kv,
+                window_size=meta.window_size,
                 backend="triton" if chosen_backend == "triton_op" else chosen_backend,
             )
 

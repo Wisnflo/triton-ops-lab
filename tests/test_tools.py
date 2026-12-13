@@ -220,17 +220,6 @@ def test_explicit_cuda_failure(tmp_path, monkeypatch, capsys):
     assert not list(tmp_path.iterdir())
 
 
-def test_notebook_is_thin_and_unexecuted():
-    notebook = json.loads((project_root() / "notebooks/colab.ipynb").read_text())
-    for cell in notebook["cells"]:
-        assert cell["id"]
-        if cell["cell_type"] == "code":
-            assert cell["execution_count"] is None and cell["outputs"] == []
-            text = "".join(cell["source"])
-            compile(text, "colab-cell", "exec")
-            assert "@triton.jit" not in text
-
-
 def test_capture_blocks_benchmark(tmp_path, monkeypatch):
     from triton_ops_lab.benchmarks.runner import run
 

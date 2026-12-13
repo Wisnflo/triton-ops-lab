@@ -14,17 +14,28 @@ class UnsupportedBackend(RuntimeError):
     pass
 
 
+_IS_LINUX = platform.system() == "Linux"
+_TRITON_IMPORTED = False
+_CAP_CHECKED = False
+_KERNEL_MODULE_CACHE: dict[str, object] = {}
+
+
 def require_cuda():
-    if platform.system() != "Linux" or not torch.cuda.is_available():
+    global _TRITON_IMPORTED, _CAP_CHECKED
+    if not _IS_LINUX or not torch.cuda.is_available():
         raise UnsupportedBackend(
             "Triton experiments require a Linux NVIDIA CUDA host; no CPU fallback"
         )
-    if torch.cuda.get_device_capability()[0] < 8:
-        raise UnsupportedBackend("GPU compute capability must be >= 8.0")
-    try:
-        importlib.import_module("triton")
-    except ImportError as exc:
-        raise UnsupportedBackend("Compatible Triton installation is missing") from exc
+    if not _CAP_CHECKED:
+        if torch.cuda.get_device_capability()[0] < 8:
+            raise UnsupportedBackend("GPU compute capability must be >= 8.0")
+        _CAP_CHECKED = True
+    if not _TRITON_IMPORTED:
+        try:
+            importlib.import_module("triton")
+        except ImportError as exc:
+            raise UnsupportedBackend("Compatible Triton installation is missing") from exc
+        _TRITON_IMPORTED = True
 
 
 def _validate(tensors, backend):
@@ -38,8 +49,11 @@ def _validate(tensors, backend):
             raise ValueError("Only floating point FP16/BF16/FP32/FP64 inputs supported")
         if t.dtype != first.dtype or t.device != first.device:
             raise ValueError("All inputs must have the same dtype and device")
-        if not t.numel() or any(s <= 0 for s in t.stride()):
+        if not t.numel():
             raise ValueError("Empty tensors and non-positive strides are unsupported")
+        for s in t.stride():
+            if s <= 0:
+                raise ValueError("Empty tensors and non-positive strides are unsupported")
         if t.requires_grad:
             raise ValueError("Forward inference only; detach inputs before calling")
     if backend == "triton":
@@ -48,8 +62,16 @@ def _validate(tensors, backend):
             raise ValueError("Triton backend requires CUDA FP16/BF16 tensors")
 
 
+def _kernel_module(name):
+    mod = _KERNEL_MODULE_CACHE.get(name)
+    if mod is None:
+        mod = importlib.import_module(f".kernels.{name}", __package__)
+        _KERNEL_MODULE_CACHE[name] = mod
+    return mod
+
+
 def _kernel(name):
-    return getattr(importlib.import_module(f".kernels.{name}", __package__), name)
+    return getattr(_kernel_module(name), name)
 
 
 def _validate_config(config, op, backend):
@@ -205,6 +227,7 @@ def _validate_matmul(a, b, bias, activation, backend, variant, config, residual=
         "fused",
         "splitk",
         "persistent",
+        "gemv",
     }:
         raise ValueError("Unsupported activation or GEMM variant")
 
@@ -408,11 +431,15 @@ def _validate_gqa(q, k, v, causal, backend, config, out=None):
 
 
 @torch.no_grad()
-def gqa_attention(q, k, v, *, causal=False, backend="torch", config=None, out=None):
+def gqa_attention(
+    q, k, v, *, causal=False, backend="torch", config=None, out=None, out_layout="bhnd"
+):
     _validate_gqa(q, k, v, causal, backend, config, out=out)
     if backend == "triton":
-        module = importlib.import_module(".kernels.gqa", __package__)
-        return module.gqa_attention(q, k, v, causal=causal, config=config, out=out)
+        module = _kernel_module("gqa")
+        return module.gqa_attention(
+            q, k, v, causal=causal, config=config, out=out, out_layout=out_layout
+        )
     if backend == "reference":
         res = references.gqa_attention(q, k, v, causal=causal)
     else:
@@ -482,12 +509,21 @@ def mla_attention(
     backend="torch",
     config=None,
     out=None,
+    out_layout="bhnd",
 ):
     _validate_mla(q_nope, q_rope, kv_latent, k_rope, causal, scale, backend, config, out=out)
     if backend == "triton":
-        module = importlib.import_module(".kernels.mla", __package__)
+        module = _kernel_module("mla")
         return module.mla_attention(
-            q_nope, q_rope, kv_latent, k_rope, causal=causal, scale=scale, config=config, out=out
+            q_nope,
+            q_rope,
+            kv_latent,
+            k_rope,
+            causal=causal,
+            scale=scale,
+            config=config,
+            out=out,
+            out_layout=out_layout,
         )
     res = references.mla_attention(q_nope, q_rope, kv_latent, k_rope, causal=causal, scale=scale)
     if out is not None:
@@ -557,7 +593,6 @@ def attention_backward(
     return references.attention_backward(grad_out, q, k, v, causal=causal)
 
 
-@torch.no_grad()
 def gqa_paged_decode(
     q,
     k_cache,
@@ -569,18 +604,16 @@ def gqa_paged_decode(
     v_scale=None,
     scale=None,
     split_kv="auto",
+    window_size=None,
     backend="torch",
 ):
-    if backend not in {"torch", "reference", "triton"}:
-        raise ValueError(f"Unknown backend: {backend}")
-    if k_cache.shape != v_cache.shape or k_cache.ndim != 4:
-        raise ValueError("k_cache and v_cache must match and be 4D [num_blocks, block_size, H_kv, D]")
-    if k_cache.shape[1] not in {16, 32, 64}:
-        raise ValueError("Paged KV block_size must be in {16, 32, 64}")
     if backend == "triton":
+        if k_cache.shape != v_cache.shape or k_cache.ndim != 4:
+            raise ValueError("k_cache and v_cache must match and be 4D [num_blocks, block_size, H_kv, D]")
+        if k_cache.shape[1] not in {16, 32, 64}:
+            raise ValueError("Paged KV block_size must be in {16, 32, 64}")
         require_cuda()
-        module = importlib.import_module(".kernels.serving_attention", __package__)
-        return module.gqa_paged_decode(
+        return _kernel_module("serving_attention").gqa_paged_decode(
             q,
             k_cache,
             v_cache,
@@ -590,17 +623,26 @@ def gqa_paged_decode(
             v_scale=v_scale,
             scale=scale,
             split_kv=split_kv,
+            window_size=window_size,
         )
-    return references.gqa_paged_decode(
-        q,
-        k_cache,
-        v_cache,
-        block_table,
-        seq_lens,
-        k_scale=k_scale,
-        v_scale=v_scale,
-        scale=scale,
-    )
+    if backend not in {"torch", "reference"}:
+        raise ValueError(f"Unknown backend: {backend}")
+    if k_cache.shape != v_cache.shape or k_cache.ndim != 4:
+        raise ValueError("k_cache and v_cache must match and be 4D [num_blocks, block_size, H_kv, D]")
+    if k_cache.shape[1] not in {16, 32, 64}:
+        raise ValueError("Paged KV block_size must be in {16, 32, 64}")
+    with torch.no_grad():
+        return references.gqa_paged_decode(
+            q,
+            k_cache,
+            v_cache,
+            block_table,
+            seq_lens,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            scale=scale,
+            window_size=window_size,
+        )
 
 
 @torch.no_grad()
@@ -626,7 +668,7 @@ def mla_paged_decode(
         raise ValueError("MLA paged KV block_size must be in {16, 32, 64}")
     if backend == "triton":
         require_cuda()
-        module = importlib.import_module(".kernels.serving_attention", __package__)
+        module = _kernel_module("serving_attention")
         return module.mla_paged_decode(
             q_nope,
             q_rope,
@@ -662,6 +704,7 @@ def gqa_ragged_prefill(
     *,
     max_seqlen_q=None,
     causal=True,
+    window_size=None,
     backend="torch",
     config=None,
 ):
@@ -669,7 +712,7 @@ def gqa_ragged_prefill(
     if q.ndim != 3 or k.ndim != 3 or v.ndim != 3:
         raise ValueError("gqa_ragged_prefill requires 3D [total_tokens, H, D] tensors")
     if backend == "triton":
-        module = importlib.import_module(".kernels.serving_attention", __package__)
+        module = _kernel_module("serving_attention")
         return module.gqa_ragged_prefill(
             q,
             k,
@@ -678,9 +721,12 @@ def gqa_ragged_prefill(
             cu_seqlens_k,
             max_seqlen_q=max_seqlen_q,
             causal=causal,
+            window_size=window_size,
             config=config,
         )
-    return references.gqa_ragged_prefill(q, k, v, cu_seqlens_q, cu_seqlens_k, causal=causal)
+    return references.gqa_ragged_prefill(
+        q, k, v, cu_seqlens_q, cu_seqlens_k, causal=causal, window_size=window_size
+    )
 
 
 @torch.no_grad()
@@ -769,6 +815,54 @@ def matmul_fp8(
 
 
 @torch.no_grad()
+def matmul_fp8_blockwise(
+    a_fp8,
+    b_fp8,
+    scale_a,
+    scale_b,
+    *,
+    bias=None,
+    activation=None,
+    residual=None,
+    out_dtype=torch.float16,
+    config=None,
+    persistent=True,
+    backend="torch",
+):
+    if backend not in {"torch", "reference", "triton"}:
+        raise ValueError(f"Unknown backend: {backend}")
+    if a_fp8.ndim != 2 or b_fp8.ndim != 2 or a_fp8.shape[1] != b_fp8.shape[0]:
+        raise ValueError("matmul_fp8_blockwise requires [M, K] and [K, N] matrices")
+    if backend == "triton":
+        require_cuda()
+        if torch.cuda.get_device_capability(a_fp8.device) < (8, 9):
+            raise UnsupportedBackend("Native FP8 blockwise GEMM requires NVIDIA Ada sm_89 or newer")
+        module = importlib.import_module(".kernels.matmul", __package__)
+        return module.matmul_fp8_blockwise(
+            a_fp8,
+            b_fp8,
+            scale_a,
+            scale_b,
+            bias=bias,
+            activation=activation,
+            residual=residual,
+            out_dtype=out_dtype,
+            config=config,
+            persistent=persistent,
+        )
+    return references.matmul_fp8_blockwise(
+        a_fp8,
+        b_fp8,
+        scale_a,
+        scale_b,
+        bias=bias,
+        activation=activation,
+        residual=residual,
+        out_dtype=out_dtype,
+    )
+
+
+@torch.no_grad()
 def rmsnorm(x, weight=None, *, eps=1e-6, backend="torch"):
     tensors = (x,) if weight is None else (x, weight)
     _validate(tensors, backend)
@@ -777,9 +871,21 @@ def rmsnorm(x, weight=None, *, eps=1e-6, backend="torch"):
     if weight is not None and (weight.shape != (x.shape[-1],) or not weight.is_contiguous()):
         raise ValueError("rmsnorm weight must be a contiguous [D] vector")
     if backend == "triton":
-        module = importlib.import_module(".kernels.rmsnorm", __package__)
-        return module.rmsnorm(x, weight=weight, eps=eps)
+        return _kernel_module("rmsnorm").rmsnorm(x, weight=weight, eps=eps)
     return references.rmsnorm(x, weight=weight, eps=eps)
+
+
+@torch.no_grad()
+def residual_rmsnorm(x, residual, weight=None, *, eps=1e-6, backend="torch"):
+    tensors = (x, residual) if weight is None else (x, residual, weight)
+    _validate(tensors, backend)
+    if x.ndim < 2 or not x.is_contiguous() or residual.shape != x.shape or not residual.is_contiguous():
+        raise ValueError("residual_rmsnorm requires matching contiguous >=2D tensors")
+    if weight is not None and (weight.shape != (x.shape[-1],) or not weight.is_contiguous()):
+        raise ValueError("residual_rmsnorm weight must be a contiguous [D] vector")
+    if backend == "triton":
+        return _kernel_module("rmsnorm").residual_rmsnorm(x, residual, weight=weight, eps=eps)
+    return references.residual_rmsnorm(x, residual, weight=weight, eps=eps)
 
 
 @torch.no_grad()
@@ -788,11 +894,23 @@ def swiglu(gate, up, *, backend="torch"):
     if gate.shape != up.shape:
         raise ValueError("swiglu requires matching gate and up shapes")
     if backend == "triton":
-        module = importlib.import_module(".kernels.swiglu", __package__)
-        return module.swiglu(gate, up)
+        return _kernel_module("swiglu").swiglu(gate, up)
     if backend == "reference":
         return references.swiglu(gate, up)
     return (F.silu(gate.float()) * up.float()).to(gate.dtype)
+
+
+@torch.no_grad()
+def swiglu_packed(gate_up, *, backend="torch"):
+    _validate((gate_up,), backend)
+    if gate_up.ndim < 2 or gate_up.shape[-1] % 2 != 0:
+        raise ValueError("swiglu_packed requires >=2D tensor with even last dim (2 * D)")
+    if backend == "triton":
+        return _kernel_module("swiglu").swiglu_packed(gate_up)
+    if backend == "reference":
+        return references.swiglu_packed(gate_up)
+    d = gate_up.shape[-1] // 2
+    return (F.silu(gate_up[..., :d].float()) * gate_up[..., d:].float()).to(gate_up.dtype)
 
 
 @torch.no_grad()
@@ -801,9 +919,94 @@ def rope(x, cos, sin, *, backend="torch"):
     if x.ndim != 4 or x.shape[-1] % 2 != 0 or x.stride(-1) != 1:
         raise ValueError("rope requires 4D [B, H, N, D] tensor with even D and stride(-1)==1")
     if backend == "triton":
-        module = importlib.import_module(".kernels.rope", __package__)
-        return module.rope(x, cos, sin)
+        return _kernel_module("rope").rope(x, cos, sin)
     return references.rope(x, cos, sin)
+
+
+@torch.no_grad()
+def rope_and_cache_update(
+    q, k, v, k_cache, v_cache, cos, sin, pos, *, apply_rope=True, backend="torch"
+):
+    _validate((q, k, v, k_cache, v_cache), backend)
+    if backend == "triton":
+        return _kernel_module("rope").rope_and_cache_update(
+            q, k, v, k_cache, v_cache, cos, sin, pos, apply_rope=apply_rope
+        )
+    return references.rope_and_cache_update(
+        q, k, v, k_cache, v_cache, cos, sin, pos, apply_rope=apply_rope
+    )
+
+
+def gemv(
+    a,
+    b,
+    bias=None,
+    *,
+    activation=None,
+    residual=None,
+    scale_b=None,
+    split_k="auto",
+    backend="torch",
+):
+    if backend == "triton":
+        if a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[0]:
+            raise ValueError("gemv requires [M, K] and [K, N]")
+        if activation is not None and activation != "gelu":
+            raise ValueError(f"Unsupported gemv activation: {activation!r}")
+        require_cuda()
+        return _kernel_module("gemv").gemv(
+            a,
+            b,
+            bias=bias,
+            activation=activation,
+            residual=residual,
+            scale_b=scale_b,
+            split_k=split_k,
+        )
+    if backend not in {"torch", "reference"}:
+        raise ValueError(f"Unknown backend: {backend}")
+    if a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[0]:
+        raise ValueError("gemv requires [M, K] and [K, N]")
+    if activation not in {None, "gelu"}:
+        raise ValueError(f"Unsupported gemv activation: {activation!r}")
+    with torch.no_grad():
+        return references.gemv(
+            a, b, bias=bias, activation=activation, residual=residual, scale_b=scale_b
+        )
+
+
+def gemv_swiglu(a, w_gate_up, *, scale_gu=None, split_k="auto", backend="torch"):
+    if backend == "triton":
+        if a.ndim != 2 or w_gate_up.ndim != 2 or a.shape[1] != w_gate_up.shape[0]:
+            raise ValueError("gemv_swiglu requires a [1, K] and w_gate_up [K, 2*N]")
+        require_cuda()
+        return _kernel_module("gemv").gemv_swiglu(
+            a, w_gate_up, scale_gu=scale_gu, split_k=split_k
+        )
+    if backend not in {"torch", "reference"}:
+        raise ValueError(f"Unknown backend: {backend}")
+    if a.ndim != 2 or w_gate_up.ndim != 2 or a.shape[1] != w_gate_up.shape[0]:
+        raise ValueError("gemv_swiglu requires a [1, K] and w_gate_up [K, 2*N]")
+    with torch.no_grad():
+        return references.gemv_swiglu(a, w_gate_up, scale_gu=scale_gu)
+
+
+@torch.no_grad()
+def reshape_and_cache_paged(
+    k, v, k_cache, v_cache, slot_mapping, *, k_scale=None, v_scale=None, backend="torch"
+):
+    if backend not in {"torch", "reference", "triton"}:
+        raise ValueError(f"Unknown backend: {backend}")
+    if k.ndim != 3 or v.ndim != 3 or k.shape != v.shape:
+        raise ValueError("reshape_and_cache_paged requires matching 3D [T, H_kv, D] k and v")
+    if backend == "triton":
+        require_cuda()
+        return _kernel_module("serving_attention").reshape_and_cache_paged(
+            k, v, k_cache, v_cache, slot_mapping, k_scale=k_scale, v_scale=v_scale
+        )
+    return references.reshape_and_cache_paged(
+        k, v, k_cache, v_cache, slot_mapping, k_scale=k_scale, v_scale=v_scale
+    )
 
 
 @torch.no_grad()
@@ -822,7 +1025,7 @@ def fused_linear_cross_entropy(
     if x.ndim != 2 or weight.ndim != 2 or x.shape[1] != weight.shape[1]:
         raise ValueError("fused_linear_cross_entropy requires x [M, H] and weight [V, H]")
     if backend == "triton":
-        module = importlib.import_module(".kernels.fused_linear_ce", __package__)
+        module = _kernel_module("fused_linear_ce")
         loss, _, _, _ = module.fused_linear_cross_entropy_fwd_bwd(
             x,
             weight,
@@ -835,4 +1038,295 @@ def fused_linear_cross_entropy(
         return loss
     return references.fused_linear_cross_entropy(
         x, weight, targets, bias=bias, ignore_index=ignore_index
+    )
+
+
+@torch.no_grad()
+def matmul_swiglu_prefill(a, w_gate, w_up, *, backend="torch"):
+    """Fused Prefill Dual-GEMM + SwiGLU: ``silu(A @ W_gate) * (A @ W_up)``."""
+    _validate((a, w_gate, w_up), backend)
+    if a.ndim != 2 or w_gate.ndim != 2 or w_up.ndim != 2 or w_gate.shape != w_up.shape or a.shape[1] != w_gate.shape[0]:
+        raise ValueError("matmul_swiglu_prefill requires a [M, K] and matching w_gate/w_up [K, N]")
+    if backend == "triton":
+        return _kernel_module("matmul").matmul_swiglu_prefill(a, w_gate, w_up)
+    return references.matmul_swiglu_prefill(a, w_gate, w_up)
+
+
+@torch.no_grad()
+def moe_topk_gating(router_logits, top_k, *, use_sigmoid=False, renormalize=True, backend="torch"):
+    """Fused MoE Softmax/Sigmoid + Top-K + Renormalization returning ``(topk_weights, topk_ids)``."""
+    if backend not in {"torch", "reference", "triton"}:
+        raise ValueError(f"Unknown backend: {backend}")
+    if backend == "triton":
+        require_cuda()
+        return _kernel_module("moe").moe_topk_gating(
+            router_logits, top_k, use_sigmoid=use_sigmoid, renormalize=renormalize
+        )
+    return references.moe_topk_gating(
+        router_logits, top_k, use_sigmoid=use_sigmoid, renormalize=renormalize
+    )
+
+
+@torch.no_grad()
+def fused_moe_gemm(
+    x,
+    w_experts,
+    topk_ids,
+    topk_weights=None,
+    *,
+    scale_w=None,
+    apply_weights=False,
+    backend="torch",
+):
+    """Single-Launch Grouped Token-Routed MoE GEMM (FP16/BF16 & W8A16 FP8 weights)."""
+    if backend not in {"torch", "reference", "triton"}:
+        raise ValueError(f"Unknown backend: {backend}")
+    if x.ndim != 2 or w_experts.ndim != 3 or x.shape[1] != w_experts.shape[1]:
+        raise ValueError("fused_moe_gemm requires x [M, K] and w_experts [E, K, N]")
+    if backend == "triton":
+        require_cuda()
+        return _kernel_module("moe").fused_moe_gemm(
+            x,
+            w_experts,
+            topk_ids,
+            topk_weights,
+            scale_w=scale_w,
+            apply_weights=apply_weights,
+        )
+    return references.fused_moe_gemm(
+        x,
+        w_experts,
+        topk_ids,
+        topk_weights,
+        scale_w=scale_w,
+        apply_weights=apply_weights,
+    )
+
+
+@torch.no_grad()
+def fused_moe_ffn(
+    x,
+    w_gate_up,
+    w_down,
+    router_logits,
+    top_k,
+    *,
+    use_sigmoid=False,
+    renormalize=True,
+    scale_gu=None,
+    scale_down=None,
+    backend="torch",
+):
+    """End-to-end Fused MoE SwiGLU FFN layer (FP16/BF16 & W8A16 FP8)."""
+    if backend not in {"torch", "reference", "triton"}:
+        raise ValueError(f"Unknown backend: {backend}")
+    if backend == "triton":
+        require_cuda()
+        return _kernel_module("moe").fused_moe_ffn(
+            x,
+            w_gate_up,
+            w_down,
+            router_logits,
+            top_k,
+            use_sigmoid=use_sigmoid,
+            renormalize=renormalize,
+            scale_gu=scale_gu,
+            scale_down=scale_down,
+        )
+    return references.fused_moe_ffn(
+        x,
+        w_gate_up,
+        w_down,
+        router_logits,
+        top_k,
+        use_sigmoid=use_sigmoid,
+        renormalize=renormalize,
+        scale_gu=scale_gu,
+        scale_down=scale_down,
+    )
+
+
+@torch.no_grad()
+def pack_int4_weights(weight, *, group_size=128, symmetric=True):
+    """Pack ``[K, N]`` FP16/BF16 weights into ``uint8 [K // 2, N]`` W4A16 format."""
+    return references.pack_int4_weights(weight, group_size=group_size, symmetric=symmetric)
+
+
+@torch.no_grad()
+def dequantize_int4(qweight, scales, zeros=None, *, group_size=128):
+    """Dequantize ``uint8 [K // 2, N]`` W4A16 packed weights to ``[K, N]``."""
+    return references.dequantize_int4(qweight, scales, zeros, group_size=group_size)
+
+
+def matmul_w4a16(
+    a,
+    qweight,
+    scales,
+    zeros=None,
+    *,
+    group_size=128,
+    bias=None,
+    residual=None,
+    split_k="auto",
+    backend="torch",
+):
+    """W4A16 group-wise packed INT4/UINT4 GEMV & Tensor Core GEMM (4x weight compression)."""
+    if backend == "triton":
+        if a.ndim != 2 or qweight.ndim != 2 or a.shape[1] != qweight.shape[0] * 2:
+            raise ValueError("matmul_w4a16 requires a [M, K] and qweight [K // 2, N]")
+        require_cuda()
+        return _kernel_module("quant_w4a16").matmul_w4a16(
+            a,
+            qweight,
+            scales,
+            zeros,
+            group_size=group_size,
+            bias=bias,
+            residual=residual,
+            split_k=split_k,
+        )
+    if backend not in {"torch", "reference"}:
+        raise ValueError(f"Unknown backend: {backend}")
+    if a.ndim != 2 or qweight.ndim != 2 or a.shape[1] != qweight.shape[0] * 2:
+        raise ValueError("matmul_w4a16 requires a [M, K] and qweight [K // 2, N]")
+    with torch.no_grad():
+        return references.matmul_w4a16(
+            a, qweight, scales, zeros, group_size=group_size, bias=bias, residual=residual
+        )
+
+
+def ssd_chunk_scan(x, dt, a, b_mat, c_mat, *, d_skip=None, chunk_size=64, backend="torch"):
+    """Mamba-2 State-Space Duality (SSD) parallel Tensor Core chunked selective scan."""
+    if backend == "triton":
+        require_cuda()
+        return _kernel_module("ssm").ssd_chunk_scan(
+            x, dt, a, b_mat, c_mat, d_skip=d_skip, chunk_size=chunk_size
+        )
+    if backend not in {"torch", "reference"}:
+        raise ValueError(f"Unknown backend: {backend}")
+    with torch.no_grad():
+        return references.ssd_chunk_scan(x, dt, a, b_mat, c_mat, d_skip=d_skip, chunk_size=chunk_size)
+
+
+def fused_argmax_logits(logits, *, backend="torch"):
+    """Split-V vectorized greedy argmax over ``[B, V]`` vocabulary logits."""
+    if backend == "triton":
+        require_cuda()
+        return _kernel_module("sampling").fused_argmax_logits(logits)
+    if backend not in {"torch", "reference"}:
+        raise ValueError(f"Unknown backend: {backend}")
+    with torch.no_grad():
+        return references.fused_argmax_logits(logits)
+
+
+def fused_top_k_top_p_sample(
+    logits, *, top_k=50, top_p=0.95, temperature=1.0, seed=42, backend="torch"
+):
+    """Fused 2-stage Top-K + Temperature + Top-P Nucleus Sampling over ``[B, V]`` logits."""
+    if backend == "triton":
+        require_cuda()
+        return _kernel_module("sampling").fused_top_k_top_p_sample(
+            logits, top_k=top_k, top_p=top_p, temperature=temperature, seed=seed
+        )
+    if backend not in {"torch", "reference"}:
+        raise ValueError(f"Unknown backend: {backend}")
+    with torch.no_grad():
+        return references.fused_top_k_top_p_sample(
+            logits, top_k=top_k, top_p=top_p, temperature=temperature, seed=seed
+        )
+
+
+@torch.no_grad()
+def qk_norm_rope_and_cache(
+    q,
+    k,
+    v,
+    q_norm_weight,
+    k_norm_weight,
+    k_cache,
+    v_cache,
+    cos,
+    sin,
+    pos,
+    *,
+    eps=1e-6,
+    weight_offset=0.0,
+    backend="torch",
+):
+    """Qwen3 / Gemma-3 / Llama-4 single-kernel Fused QK-RMSNorm + RoPE + KV Cache append."""
+    _validate((q, k, v, q_norm_weight, k_norm_weight, k_cache, v_cache), backend)
+    if backend == "triton":
+        return _kernel_module("rope").qk_norm_rope_and_cache(
+            q,
+            k,
+            v,
+            q_norm_weight,
+            k_norm_weight,
+            k_cache,
+            v_cache,
+            cos,
+            sin,
+            pos,
+            eps=eps,
+            weight_offset=weight_offset,
+        )
+    return references.qk_norm_rope_and_cache(
+        q,
+        k,
+        v,
+        q_norm_weight,
+        k_norm_weight,
+        k_cache,
+        v_cache,
+        cos,
+        sin,
+        pos,
+        eps=eps,
+        weight_offset=weight_offset,
+    )
+
+
+@torch.no_grad()
+def fused_adamw_step(
+    param,
+    grad,
+    exp_avg,
+    exp_avg_sq,
+    *,
+    step,
+    lr=1e-3,
+    beta1=0.9,
+    beta2=0.999,
+    eps=1e-8,
+    weight_decay=0.01,
+    backend="torch",
+):
+    """Single-pass vectorized decoupled AdamW optimizer update (in-place)."""
+    if backend not in {"torch", "reference", "triton"}:
+        raise ValueError(f"Unknown backend: {backend}")
+    if backend == "triton":
+        require_cuda()
+        return _kernel_module("optimizer").fused_adamw_step(
+            param,
+            grad,
+            exp_avg,
+            exp_avg_sq,
+            step=step,
+            lr=lr,
+            beta1=beta1,
+            beta2=beta2,
+            eps=eps,
+            weight_decay=weight_decay,
+        )
+    return references.fused_adamw_step(
+        param,
+        grad,
+        exp_avg,
+        exp_avg_sq,
+        step=step,
+        lr=lr,
+        beta1=beta1,
+        beta2=beta2,
+        eps=eps,
+        weight_decay=weight_decay,
     )

@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "name": "a100-v3-benchmarks",
+  "hardware": {
+    "gpu": "NVIDIA A100-SXM4-80GB",
+    "compute_capability": "sm_80",
+    "sm_count": 108,
+    "hbm_copy_sol_gbps": 1719.0
+  },
+  "standalone_engines": [
+    {
+      "id": "qwen3-8b-bf16",
+      "model": "Qwen/Qwen3-8B",
+      "engine": "TritonCausalLMEngine",
+      "weight_mode": "native",
+      "kv_cache_dtype": "auto",
+      "prompt_lens": [512, 2048],
+      "decode_steps": 128,
+      "script": "scripts/phase12_real_llm_bench.py"
+    },
+    {
+      "id": "qwen3-8b-paged-fp8-kv",
+      "model": "Qwen/Qwen3-8B",
+      "engine": "TritonCausalLMEngine",
+      "weight_mode": "native",
+      "kv_cache_dtype": "fp8",
+      "prompt_lens": [512, 2048],
+      "decode_steps": 128,
+      "script": "scripts/phase13_frontier_llm_bench.py"
+    },
+    {
+      "id": "qwen3-8b-awq-marlin-w4a16",
+      "model": "Qwen/Qwen3-8B-AWQ",
+      "engine": "TritonCausalLMEngine",
+      "weight_mode": "w4a16",
+      "quant_lm_head": true,
+      "kv_cache_dtype": "auto",
+      "prompt_lens": [512, 2048],
+      "decode_steps": 128,
+      "script": "scripts/phase13_frontier_llm_bench.py"
+    },
+    {
+      "id": "qwen3-30b-a3b-moe",
+      "model": "Qwen/Qwen3-30B-A3B",
+      "engine": "TritonMoECausalLMEngine",
+      "weight_modes": ["native", "w8a16"],
+      "kv_cache_dtypes": ["auto", "fp8"],
+      "prompt_len": 512,
+      "decode_steps": 128,
+      "script": "scripts/phase13_frontier_llm_bench.py"
+    }
+  ],
+  "vllm_serving": {
+    "vllm_version": "0.35.0",
+    "attention_backends": ["TRITON_OPS_LAB", "TRITON_ATTN", "FLASH_ATTN"],
+    "models": [
+      {
+        "model": "Qwen/Qwen3-8B",
+        "kv_cache_dtypes": ["auto", "fp8"],
+        "batch_sizes": [1, 8, 32]
+      },
+      {
+        "model": "Qwen/Qwen3-30B-A3B",
+        "kv_cache_dtypes": ["auto", "fp8"],
+        "batch_sizes": [1, 2, 8]
+      }
+    ],
+    "sampling_vocabs": [151936, 256000],
+    "script": "scripts/phase14_vllm_ab_bench.py"
+  }
+}

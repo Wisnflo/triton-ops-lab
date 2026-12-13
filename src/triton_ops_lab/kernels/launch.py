@@ -1,8 +1,47 @@
 """Pre-bound CompiledKernel launch helper for Triton 3.4.0 and 3.7-3.9+ dual-ABI compatibility."""
 
+from dataclasses import dataclass
 import re
 
 from .capture import capture
+
+_TRITON_VER_CACHE = None
+_APPROX_FDIV_CACHE = None
+_SM_COUNT_CACHE: dict[int, int] = {}
+_CAPABILITY_CACHE: dict[int, tuple[int, int]] = {}
+_PROFILE_CACHE: dict[int, "DeviceProfile"] = {}
+
+
+@dataclass(frozen=True)
+class DeviceProfile:
+    """Cached CUDA hardware architecture profile replacing fragile ``num_sms >= 100`` proxies."""
+
+    sm_count: int
+    capability: tuple[int, int]
+    max_smem_optin: int
+    l2_cache_bytes: int
+
+    @property
+    def has_large_smem(self) -> bool:
+        """True on GPUs with >=140 KB opt-in shared memory/block (A100 163 KB, H100 227 KB, B200)."""
+        return self.max_smem_optin >= 140 * 1024
+
+    @property
+    def is_datacenter_high_bw(self) -> bool:
+        """True on high-SM, large-SMEM datacenter GPUs (A100/H100/B200); False on L4/A10/RTX 4090."""
+        return self.sm_count >= 100 and self.has_large_smem
+
+    @property
+    def supports_native_fp8(self) -> bool:
+        return self.capability >= (8, 9)
+
+
+_DEFAULT_PROFILE = DeviceProfile(
+    sm_count=58,
+    capability=(8, 9),
+    max_smem_optin=101376,
+    l2_cache_bytes=48 * 1024 * 1024,
+)
 
 
 def triton_version_tuple(version_str=None):
@@ -10,13 +49,19 @@ def triton_version_tuple(version_str=None):
 
     Returns ``(0, 0, 0)`` if Triton is not installed or the version cannot be parsed.
     """
+    global _TRITON_VER_CACHE
     if version_str is None:
+        if _TRITON_VER_CACHE is not None:
+            return _TRITON_VER_CACHE
         try:
             import triton
 
             version_str = getattr(triton, "__version__", "")
         except Exception:
             return (0, 0, 0)
+        parsed = triton_version_tuple(version_str)
+        _TRITON_VER_CACHE = parsed
+        return parsed
     match = re.match(r"^\s*(\d+)\.(\d+)(?:\.(\d+))?", str(version_str))
     if not match:
         return (0, 0, 0)
@@ -25,6 +70,9 @@ def triton_version_tuple(version_str=None):
 
 def has_approx_fdiv():
     """Return True when ``triton.language.fdiv(..., approx=True)`` is available (Triton 3.7-3.9+)."""
+    global _APPROX_FDIV_CACHE
+    if _APPROX_FDIV_CACHE is not None:
+        return _APPROX_FDIV_CACHE
     try:
         import inspect
 
@@ -32,11 +80,121 @@ def has_approx_fdiv():
 
         fdiv = getattr(tl, "fdiv", None)
         if fdiv is None:
+            _APPROX_FDIV_CACHE = False
             return False
         sig = inspect.signature(fdiv)
-        return "approx" in sig.parameters
+        _APPROX_FDIV_CACHE = "approx" in sig.parameters
+        return _APPROX_FDIV_CACHE
     except Exception:
         return False
+
+
+def _resolve_cuda_index(device) -> int:
+    import torch
+
+    if isinstance(device, torch.device) and device.type == "cuda":
+        if device.index is not None:
+            return int(device.index)
+        if torch.cuda.is_available():
+            return int(torch.cuda.current_device())
+    return 0
+
+
+def _fallback_smem_optin(cap: tuple[int, int]) -> int:
+    major, minor = cap
+    if major >= 9:
+        return 232448  # Hopper sm_90 / Blackwell sm_100+ (227 KB opt-in)
+    if (major, minor) == (8, 0):
+        return 166912  # Ampere A100 sm_80 (163 KB opt-in)
+    if major == 8:
+        return 101376  # Ampere sm_86 / Ada sm_89 (99 KB opt-in)
+    return 49152
+
+
+def _fallback_l2_bytes(cap: tuple[int, int]) -> int:
+    major, minor = cap
+    if major >= 9:
+        return 50 * 1024 * 1024
+    if (major, minor) == (8, 0):
+        return 40 * 1024 * 1024
+    if (major, minor) == (8, 9):
+        return 48 * 1024 * 1024
+    if (major, minor) == (8, 6):
+        return 6 * 1024 * 1024
+    return 4 * 1024 * 1024
+
+
+def device_profile(device) -> DeviceProfile:
+    """Return cached ``DeviceProfile`` (SM count, capability, opt-in SMEM, L2 size)."""
+    import torch
+
+    if isinstance(device, torch.device) and device.type == "cuda":
+        idx = _resolve_cuda_index(device)
+        cached = _PROFILE_CACHE.get(idx)
+        if cached is not None:
+            return cached
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(idx)
+            cap = (int(props.major), int(props.minor))
+            sm_count = int(props.multi_processor_count)
+            smem_optin = int(
+                getattr(props, "shared_memory_per_block_optin", 0)
+                or getattr(props, "max_shared_memory_per_block", 0)
+                or 0
+            )
+            # Some PyTorch builds expose only the 48 KB default limit in max_shared_memory_per_block.
+            if smem_optin <= 49152 and cap >= (8, 0):
+                smem_optin = max(smem_optin, _fallback_smem_optin(cap))
+            l2_bytes = int(getattr(props, "L2_cache_size", 0) or 0)
+            if l2_bytes <= 0:
+                l2_bytes = _fallback_l2_bytes(cap)
+            prof = DeviceProfile(
+                sm_count=sm_count,
+                capability=cap,
+                max_smem_optin=smem_optin,
+                l2_cache_bytes=l2_bytes,
+            )
+            _PROFILE_CACHE[idx] = prof
+            _SM_COUNT_CACHE[idx] = sm_count
+            _CAPABILITY_CACHE[idx] = cap
+            return prof
+    return _DEFAULT_PROFILE
+
+
+def device_sm_count(device) -> int:
+    """Return cached SM count for a CUDA device (zero per-call driver property query)."""
+    import torch
+
+    if isinstance(device, torch.device) and device.type == "cuda":
+        idx = _resolve_cuda_index(device)
+        cached = _SM_COUNT_CACHE.get(idx)
+        if cached is not None:
+            return cached
+        return device_profile(device).sm_count
+    return _DEFAULT_PROFILE.sm_count
+
+
+def device_capability(device) -> tuple[int, int]:
+    """Return cached ``(major, minor)`` compute capability for a CUDA device."""
+    import torch
+
+    if isinstance(device, torch.device) and device.type == "cuda":
+        idx = _resolve_cuda_index(device)
+        cached = _CAPABILITY_CACHE.get(idx)
+        if cached is not None:
+            return cached
+        return device_profile(device).capability
+    return _DEFAULT_PROFILE.capability
+
+
+def needs_fp8_u8_emul(tensor) -> bool:
+    """Return True when ``float8_e4m3fn`` must be passed as ``uint8`` + in-register decoded (sm < 8.9)."""
+    import torch
+
+    fp8_ty = getattr(torch, "float8_e4m3fn", None)
+    if fp8_ty is None or tensor.dtype != fp8_ty:
+        return False
+    return device_capability(tensor.device) < (8, 9)
 
 
 def normalize_grid(grid):
@@ -90,7 +248,7 @@ def runtime_arg_indices(jit_fn, compiled, num_args):
         const_indices = {_param_index(k, arg_names) for k in raw_constants}
         indices = []
         for key, ty in sig.items():
-            if ty == "constexpr":
+            if ty in ("constexpr", "None") or ty is None:
                 continue
             idx = _param_index(key, arg_names)
             if idx is not None and idx not in const_indices and 0 <= idx < num_args:

@@ -7,16 +7,18 @@ import triton
 import triton.language as tl
 
 from .capture import capture
+from .cpp_launcher import fast_launch_cubin
+from .launch import triton_version_tuple
 
 LOG2E = 1.4426950408889634
 
 
 def default_bwd_config(n, d):
-    """Select L4/A10-tuned large-tile backward config (0 spills, <=99 KB SMEM)."""
+    """Select L4/A10-tuned large-tile backward config (0 spills on Triton 3.4 & 3.9, <=99 KB SMEM)."""
     if d <= 64 and n >= 128:
-        return {"bm": 64, "bn": 64, "warps": 4, "stages": 2, "eviction_policy": "evict_first"}
+        return {"bm": 64, "bn": 64, "warps": 8, "stages": 2, "eviction_policy": "evict_first"}
     if d == 128 and n >= 128:
-        return {"bm": 64, "bn": 32, "warps": 4, "stages": 2, "eviction_policy": "evict_first"}
+        return {"bm": 64, "bn": 32, "warps": 8, "stages": 2, "eviction_policy": "evict_first"}
     return {"bm": 32, "bn": 32, "warps": 4, "stages": 2, "eviction_policy": "none"}
 
 
@@ -361,8 +363,12 @@ def _attention_bwd_dkdv(
         dk = tl.dot(tl.trans(ds_mat.to(q.dtype)), q, dk)
 
     # 2. Unmasked interior blocks (no causal check, no boundary masks when col_full).
-    interior_start = diag_end if CAUSAL else 0
-    interior_end = full_m_end if col_full else interior_start
+    if CAUSAL:
+        interior_start = diag_end
+        interior_end = tl.maximum(interior_start, full_m_end) if col_full else interior_start
+    else:
+        interior_start = 0
+        interior_end = full_m_end if col_full else 0
     for m_idx in range(interior_start, interior_end):
         rows = m_idx * BM + tl.arange(0, BM)
         if EVICT_FIRST:
@@ -584,7 +590,8 @@ def attention_fwd_lse(q, k, v, causal=False, config=None):
     qk_scale = (1.0 / math.sqrt(d)) * LOG2E
     out = torch.empty(q.shape, device=q.device, dtype=q.dtype)
     lse = torch.empty((b, h, n), device=q.device, dtype=torch.float32)
-    compiled = _attention_fwd_lse[(triton.cdiv(n, cfg["bm"]), b * h)](
+    grid = (triton.cdiv(n, cfg["bm"]), b * h)
+    args = (
         q,
         k,
         v,
@@ -601,16 +608,26 @@ def attention_fwd_lse(q, k, v, causal=False, config=None):
         causal,
         cfg["bm"],
         cfg["bn"],
+    )
+    key = ("attn_fwd_lse", q.dtype, k.dtype, v.dtype, d, causal, cfg["bm"], cfg["bn"])
+    if not fast_launch_cubin(
+        key,
+        _attention_fwd_lse,
+        grid,
+        args,
         num_warps=cfg["warps"],
         num_stages=cfg["stages"],
-    )
-    capture(compiled, "attention-fwd-lse")
+        label="attention-fwd-lse",
+    ):
+        compiled = _attention_fwd_lse[grid](*args, num_warps=cfg["warps"], num_stages=cfg["stages"])
+        capture(compiled, "attention-fwd-lse")
     return out, lse
 
 
 def attention_backward(grad_out, q, k, v, out, lse, causal=False, config=None):
-    """Compute race-free ``(dQ, dK, dV)`` using large-tile FlashAttention-2 recomputation."""
+    """Compute race-free ``(dQ, dK, dV)`` using 0-spill large-tile FlashAttention-2 + C++ CUBIN v3."""
     b, h, n, d = q.shape
+    lse = lse if lse.is_contiguous() else lse.contiguous()
     cfg = config or default_bwd_config(n, d)
     sm_scale = 1.0 / math.sqrt(d)
     qk_scale_log2 = sm_scale * LOG2E
@@ -618,7 +635,8 @@ def attention_backward(grad_out, q, k, v, out, lse, causal=False, config=None):
     evict_first = _bwd_evict_code(cfg.get("eviction_policy", "none")) == 1
 
     delta = torch.empty((b, h, n), device=q.device, dtype=torch.float32)
-    compiled_pre = _attention_bwd_preprocess[(triton.cdiv(n, bm), b * h)](
+    grid_pre = (triton.cdiv(n, bm), b * h)
+    args_pre = (
         out,
         grad_out,
         delta,
@@ -628,16 +646,39 @@ def attention_backward(grad_out, q, k, v, out, lse, causal=False, config=None):
         *grad_out.stride(),
         d,
         bm,
+    )
+    key_pre = ("attn_bwd_pre", out.dtype, grad_out.dtype, d, bm)
+    if not fast_launch_cubin(
+        key_pre,
+        _attention_bwd_preprocess,
+        grid_pre,
+        args_pre,
         num_warps=4,
         num_stages=2,
-    )
-    capture(compiled_pre, "attention-bwd-preprocess")
+        label="attention-bwd-preprocess",
+    ):
+        compiled_pre = _attention_bwd_preprocess[grid_pre](*args_pre, num_warps=4, num_stages=2)
+        capture(compiled_pre, "attention-bwd-preprocess")
 
     dq = torch.empty(q.shape, device=q.device, dtype=q.dtype)
     dk = torch.empty(k.shape, device=k.device, dtype=k.dtype)
     dv = torch.empty(v.shape, device=v.device, dtype=v.dtype)
 
-    compiled_dkdv = _attention_bwd_dkdv[(triton.cdiv(n, bn), b * h)](
+    # _attention_bwd_dkdv holds k, v, dk, dv, q, do, p, dp, ds simultaneously; using bm=32
+    # with bn=64, warps=8 keeps full 64x64 dk/dv accumulators while guaranteeing 0 register spills
+    # on both Triton 3.4.0 (stages=1) and Triton 3.9.0 (stages=2).
+    bm_dkdv = 32 if (config is None and bm >= 64 and bn >= 64) else bm
+    stages_dkdv = (
+        1
+        if (
+            config is None
+            and ((bm >= 64 and bn >= 64) or (d == 128 and bm >= 64))
+            and triton_version_tuple() < (3, 7, 0)
+        )
+        else cfg["stages"]
+    )
+    grid_dkdv = (triton.cdiv(n, bn), b * h)
+    args_dkdv = (
         q,
         k,
         v,
@@ -658,15 +699,39 @@ def attention_backward(grad_out, q, k, v, out, lse, causal=False, config=None):
         qk_scale_log2,
         d,
         causal,
-        bm,
+        bm_dkdv,
         bn,
         evict_first,
-        num_warps=cfg["warps"],
-        num_stages=cfg["stages"],
     )
-    capture(compiled_dkdv, "attention-bwd-dkdv")
+    key_dkdv = (
+        "attn_bwd_dkdv",
+        q.dtype,
+        k.dtype,
+        v.dtype,
+        grad_out.dtype,
+        lse.dtype,
+        d,
+        causal,
+        bm_dkdv,
+        bn,
+        evict_first,
+    )
+    if not fast_launch_cubin(
+        key_dkdv,
+        _attention_bwd_dkdv,
+        grid_dkdv,
+        args_dkdv,
+        num_warps=cfg["warps"],
+        num_stages=stages_dkdv,
+        label="attention-bwd-dkdv",
+    ):
+        compiled_dkdv = _attention_bwd_dkdv[grid_dkdv](
+            *args_dkdv, num_warps=cfg["warps"], num_stages=stages_dkdv
+        )
+        capture(compiled_dkdv, "attention-bwd-dkdv")
 
-    compiled_dq = _attention_bwd_dq[(triton.cdiv(n, bm), b * h)](
+    grid_dq = (triton.cdiv(n, bm), b * h)
+    args_dq = (
         q,
         k,
         v,
@@ -688,9 +753,32 @@ def attention_backward(grad_out, q, k, v, out, lse, causal=False, config=None):
         bm,
         bn,
         evict_first,
+    )
+    key_dq = (
+        "attn_bwd_dq",
+        q.dtype,
+        k.dtype,
+        v.dtype,
+        grad_out.dtype,
+        lse.dtype,
+        d,
+        causal,
+        bm,
+        bn,
+        evict_first,
+    )
+    if not fast_launch_cubin(
+        key_dq,
+        _attention_bwd_dq,
+        grid_dq,
+        args_dq,
         num_warps=cfg["warps"],
         num_stages=cfg["stages"],
-    )
-    capture(compiled_dq, "attention-bwd-dq")
+        label="attention-bwd-dq",
+    ):
+        compiled_dq = _attention_bwd_dq[grid_dq](
+            *args_dq, num_warps=cfg["warps"], num_stages=cfg["stages"]
+        )
+        capture(compiled_dq, "attention-bwd-dq")
 
     return dq, dk, dv

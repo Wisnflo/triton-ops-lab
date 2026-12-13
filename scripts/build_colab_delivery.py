@@ -56,6 +56,9 @@ OUTPUT = Path('/content/triton-'+SUITE+'-evidence')
 OUTPUT.mkdir(exist_ok=True)
 os.environ['TRITON_LAB_OUTPUT_ROOT'] = str(OUTPUT)
 os.environ['MPLBACKEND'] = 'Agg'
+os.environ['TRITON_DEFAULT_FP_FUSION'] = '1'
+for _p in Path('/tmp').glob('torchinductor*'):
+    shutil.rmtree(_p, ignore_errors=True)
 if SUITE.startswith('study-'):
     os.environ['TORCHINDUCTOR_COMPILE_THREADS'] = '1'
 payload = base64.b64decode("""
@@ -69,6 +72,9 @@ bundle.write_bytes(payload)
 if not PROJECT.exists():
     subprocess.run(['git','clone',str(bundle),str(PROJECT)],check=True)
     subprocess.run(['git','checkout','--detach',COMMIT],cwd=PROJECT,check=True)
+else:
+    subprocess.run(['git','fetch',str(bundle),'HEAD'],cwd=PROJECT,check=True)
+    subprocess.run(['git','checkout','--force','--detach',COMMIT],cwd=PROJECT,check=True)
 assert subprocess.check_output(['git','rev-parse','HEAD'],cwd=PROJECT,text=True).strip()==COMMIT
 assert not subprocess.check_output(['git','status','--porcelain'],cwd=PROJECT,text=True).strip()
 subprocess.run([sys.executable,'-m','pip','install','uv==0.12.15'],check=True)
@@ -202,8 +208,9 @@ print('PHASE35_VERIFY_COMPLETE; inspect phase35-verification-summary.json')
         source = """assert json.loads((OUTPUT/'cuda-correctness.status.json').read_text())['returncode']==0
 assert json.loads((OUTPUT/'gpu-tests.status.json').read_text())['returncode']==0
 run('phase4-verify-triton340',['uv','run','--frozen','python','scripts/phase4_verify.py','--tag','triton340','--skip-sanitizer'],allowed=(0,1),stream=True)
-run('setup-triton39-venv',['uv','venv','/content/venv-triton39','--python','3.12'])
-run('install-triton39',['uv','pip','install','--python','/content/venv-triton39/bin/python','-r','envs/triton39/requirements-cuda.txt'])
+if not Path('/content/venv-triton39/bin/python').exists():
+    run('setup-triton39-venv',['uv','venv','/content/venv-triton39','--python','3.12'])
+    run('install-triton39',['uv','pip','install','--python','/content/venv-triton39/bin/python','-r','envs/triton39/requirements-cuda.txt'])
 run('install-editable-triton39',['uv','pip','install','--python','/content/venv-triton39/bin/python','--no-deps','-e','.'])
 base_jsons=sorted(OUTPUT.glob('*/phase4-verification-summary-triton340.json'))
 cmd=['/content/venv-triton39/bin/python','scripts/phase4_verify.py','--tag','triton39']
@@ -243,8 +250,9 @@ for preset in ('qwen2.5-0.5b', 'deepseek-mla-lite'):
     out_json = OUTPUT / f'phase5-e2e-{preset}.json'
     run('phase5-e2e-'+preset,['uv','run','--frozen','python','scripts/phase5_e2e_bench.py','--preset',preset,'--prompt-len','512','--decode-steps','32','--output',str(out_json)],allowed=(0,1),stream=True)
 run('phase6-sota-triton340',['uv','run','--frozen','python','scripts/phase6_sota_verify.py','--tag','triton340','--skip-sanitizer'],allowed=(0,1),stream=True)
-run('setup-triton39-venv',['uv','venv','/content/venv-triton39','--python','3.12'])
-run('install-triton39',['uv','pip','install','--python','/content/venv-triton39/bin/python','-r','envs/triton39/requirements-cuda.txt'])
+if not Path('/content/venv-triton39/bin/python').exists():
+    run('setup-triton39-venv',['uv','venv','/content/venv-triton39','--python','3.12'])
+    run('install-triton39',['uv','pip','install','--python','/content/venv-triton39/bin/python','-r','envs/triton39/requirements-cuda.txt'])
 run('install-editable-triton39',['uv','pip','install','--python','/content/venv-triton39/bin/python','--no-deps','-e','.'])
 run('phase6-sota-triton39',['/content/venv-triton39/bin/python','scripts/phase6_sota_verify.py','--tag','triton39'],allowed=(0,1),stream=True)
 print('PHASE6_SOTA_COMPLETE; inspect phase5-e2e-*.json & phase6-sota-summary-*.json')
@@ -257,6 +265,147 @@ print('PHASE6_SOTA_COMPLETE; inspect phase5-e2e-*.json & phase6-sota-summary-*.j
             "(Paged/Split-KV/Ragged/FP8 KV Serving Attention, Large-Tile Attn Bwd & Fused dGELU+dBias, "
             "Persistent+FP8 GEMM & Liger-level RMSNorm/SwiGLU/RoPE/FusedLinearCE, C++ CUBIN Launcher v2 Dynamic Decode, "
             "PTX/SASS f64_ops=0 & compute-sanitizer memcheck). Download evidence before runtime deletion.\n",
+        ]
+    if suite == "phase7-sota":
+        source = """assert json.loads((OUTPUT/'cuda-correctness.status.json').read_text())['returncode']==0
+assert json.loads((OUTPUT/'gpu-tests.status.json').read_text())['returncode']==0
+run('pytest-triton340',['uv','run','--frozen','pytest','-q'],allowed=(0,1),stream=True)
+for preset in ('qwen2.5-0.5b', 'deepseek-mla-lite'):
+    out_json = OUTPUT / f'phase5-e2e-{preset}.json'
+    run('phase5-e2e-'+preset,['uv','run','--frozen','python','scripts/phase5_e2e_bench.py','--preset',preset,'--prompt-len','512','--decode-steps','32','--output',str(out_json)],allowed=(0,1),stream=True)
+run('phase7-sota-triton340',['uv','run','--frozen','python','scripts/phase7_sota_verify.py','--tag','triton340','--skip-sanitizer'],allowed=(0,1),stream=True)
+if not Path('/content/venv-triton39/bin/python').exists():
+    run('setup-triton39-venv',['uv','venv','/content/venv-triton39','--python','3.12'])
+    run('install-triton39',['uv','pip','install','--python','/content/venv-triton39/bin/python','-r','envs/triton39/requirements-cuda.txt'])
+run('install-editable-triton39',['uv','pip','install','--python','/content/venv-triton39/bin/python','--no-deps','-e','.'])
+run('pytest-triton39',['/content/venv-triton39/bin/python','-m','pytest','tests/test_phase7.py','tests/test_phase6.py','-q'],allowed=(0,1),stream=True)
+run('phase7-sota-triton39',['/content/venv-triton39/bin/python','scripts/phase7_sota_verify.py','--tag','triton39'],allowed=(0,1),stream=True)
+print('PHASE7_SOTA_COMPLETE; inspect phase5-e2e-*.json & phase7-sota-summary-*.json')
+"""
+        compile(source, "phase7-sota-cell", "exec")
+        cells[-1]["source"] = source.splitlines(True)
+        cells[0]["source"] = [
+            f"# Triton Phase 7 Universal SOTA Engine (Colab L4/A100) · {commit[:7]}\n",
+            "Full dual-env (Triton 3.4.0 locked + Triton 3.9.0 frontier) verification: "
+            "pytest, Phase 5 E2E (Qwen2.5-0.5B & DeepSeek-MLA-Lite), and Phase 7 6-Track SOTA suite "
+            "(Head-Grouped Tensor Core Paged/FP8/Contiguous GQA & MLA + Sliding Window + Cache Writer, "
+            "Decode GEMV FP16/W8A16/SwiGLU, Persistent & Ada sm_89 0-Spill FP8 GEMM, Liger-level LLM Ops v2, "
+            "0-Spill Backward Autograd, Full-Model C++ CubinSequence Decode, PTX/SASS audit & memcheck).\n",
+        ]
+    if suite == "phase8-frontier":
+        source = """assert json.loads((OUTPUT/'cuda-correctness.status.json').read_text())['returncode']==0
+assert json.loads((OUTPUT/'gpu-tests.status.json').read_text())['returncode']==0
+run('pytest-triton340',['uv','run','--frozen','pytest','-q'],allowed=(0,1),stream=True)
+Path('/tmp/t340-pins.txt').write_text('torch==2.8.0\\ntriton==3.4.0\\n')
+run('install-sota-competitors-t340',['uv','pip','install','--python','.venv/bin/python','--no-deps','liger-kernel','packaging'],allowed=(0,1),stream=True)
+run('install-flashinfer-t340',['uv','pip','install','--python','.venv/bin/python','-c','/tmp/t340-pins.txt','flashinfer-python','ninja'],allowed=(0,1),stream=True)
+run('phase8-frontier-triton340',['.venv/bin/python','scripts/phase8_frontier_sota_bench.py','--tag','triton340','--skip-sanitizer'],allowed=(0,1),stream=True)
+if not Path('/content/venv-triton39/bin/python').exists():
+    run('setup-triton39-venv',['uv','venv','/content/venv-triton39','--python','3.12'])
+    run('install-triton39',['uv','pip','install','--python','/content/venv-triton39/bin/python','-r','envs/triton39/requirements-cuda.txt'])
+run('install-editable-triton39',['uv','pip','install','--python','/content/venv-triton39/bin/python','--no-deps','-e','.'])
+run('install-liger-t39',['uv','pip','install','--python','/content/venv-triton39/bin/python','--no-deps','liger-kernel','packaging'],allowed=(0,1),stream=True)
+run('pytest-triton39',['/content/venv-triton39/bin/python','-m','pytest','tests/test_phase8.py','tests/test_phase7.py','-q'],allowed=(0,1),stream=True)
+run('phase8-frontier-triton39',['/content/venv-triton39/bin/python','scripts/phase8_frontier_sota_bench.py','--tag','triton39'],allowed=(0,1),stream=True)
+print('PHASE8_FRONTIER_COMPLETE; inspect */phase8-frontier-summary.json')
+"""
+        compile(source, "phase8-frontier-cell", "exec")
+        cells[-1]["source"] = source.splitlines(True)
+        cells[0]["source"] = [
+            f"# Triton Phase 8 Frontier SOTA Arena (L4/A100/H100) · {commit[:7]}\n",
+            "Un-gamed head-to-head SOTA comparison against NVIDIA cuBLASLt FP8 (torch._scaled_mm), "
+            "FlashInfer, Liger-Kernel, and torch.compile(max-autotune / reduce-overhead) under BOTH "
+            "Cold-L2 (64 MB L2 Flush) and Hot-L2 (CUDA Graph), plus measured silicon Roofline % SOL, "
+            "DeepSeek-V3 Blockwise FP8 GEMM, Vocab-Tiled Flash Linear+CE (V=32K/128K), 8B-scale E2E, "
+            "dual-env IR/SASS audit (0 spills/0 f64/0 atomic) & compute-sanitizer memcheck.\n",
+        ]
+    if suite == "phase9-sota":
+        source = """assert json.loads((OUTPUT/'cuda-correctness.status.json').read_text())['returncode']==0
+assert json.loads((OUTPUT/'gpu-tests.status.json').read_text())['returncode']==0
+run('pytest-triton340',['uv','run','--frozen','pytest','-q'],allowed=(0,1),stream=True)
+Path('/tmp/t340-pins.txt').write_text('torch==2.8.0\\ntriton==3.4.0\\n')
+run('install-sota-competitors-t340',['uv','pip','install','--python','.venv/bin/python','--no-deps','liger-kernel','packaging'],allowed=(0,1),stream=True)
+run('install-flashinfer-t340',['uv','pip','install','--python','.venv/bin/python','-c','/tmp/t340-pins.txt','flashinfer-python','ninja'],allowed=(0,1),stream=True)
+run('phase9-sota-triton340',['.venv/bin/python','scripts/phase9_sota_suite_bench.py','--tag','triton340','--skip-sanitizer'],allowed=(0,1),stream=True)
+san = shutil.which('compute-sanitizer') or next((str(p) for p in sorted(Path('/usr/local').glob('cuda*/bin/compute-sanitizer'), reverse=True) if p.is_file()), None)
+if san:
+    run('sanitizer-triton340',[san,'--tool','memcheck','--target-processes','application-only','--print-limit','10','--error-exitcode','1','.venv/bin/python','-m','pytest','tests/test_phase9.py','tests/test_phase8.py','-m','gpu','-q'],allowed=(0,1),stream=True)
+if not Path('/content/venv-triton39/bin/python').exists():
+    run('setup-triton39-venv',['uv','venv','/content/venv-triton39','--python','3.12'])
+    run('install-triton39',['uv','pip','install','--python','/content/venv-triton39/bin/python','-r','envs/triton39/requirements-cuda.txt'])
+run('install-editable-triton39',['uv','pip','install','--python','/content/venv-triton39/bin/python','--no-deps','-e','.'])
+run('install-liger-t39',['uv','pip','install','--python','/content/venv-triton39/bin/python','--no-deps','liger-kernel','packaging'],allowed=(0,1),stream=True)
+run('pytest-triton39',['/content/venv-triton39/bin/python','-m','pytest','tests/test_phase9.py','tests/test_phase8.py','tests/test_phase7.py','-q'],allowed=(0,1),stream=True)
+run('phase9-sota-triton39',['/content/venv-triton39/bin/python','scripts/phase9_sota_suite_bench.py','--tag','triton39','--skip-sanitizer'],allowed=(0,1),stream=True)
+if san:
+    run('sanitizer-triton39',[san,'--tool','memcheck','--target-processes','application-only','--print-limit','10','--error-exitcode','1','/content/venv-triton39/bin/python','-m','pytest','tests/test_phase9.py','tests/test_phase8.py','-m','gpu','-q'],allowed=(0,1),stream=True)
+print('PHASE9_SOTA_COMPLETE; inspect */phase9-sota-summary.json')
+"""
+        compile(source, "phase9-sota-cell", "exec")
+        cells[-1]["source"] = source.splitlines(True)
+        cells[0]["source"] = [
+            f"# Triton Phase 9 Zero-Weakness & Frontier SOTA Operator Library (L4/A100/H100) · {commit[:7]}\n",
+            "Full 13-Arena SOTA Suite: Part A zero-weakness verification vs cuBLASLt FP8, LIVE FlashInfer TC, "
+            "Liger-Kernel & torch.compile(max-autotune / reduce-overhead) under Cold-L2 + CUDA Graph; "
+            "Part B 6 new frontier operator families (MoE, W4A16 INT4, Mamba-2 SSD, LLM Sampling V=128K, "
+            "Qwen3 QK-Norm+RoPE+Cache & Fused Prefill GEMM+SwiGLU, Fused AdamW); "
+            "Dual-env Triton 3.4.0 & 3.9.0 IR/SASS audit (0 spills/0 f64/0 atomic/0 DFMA) & memcheck.\n",
+        ]
+    if suite == "phase11-hardening":
+        source = """assert json.loads((OUTPUT/'cuda-correctness.status.json').read_text())['returncode']==0
+assert json.loads((OUTPUT/'gpu-tests.status.json').read_text())['returncode']==0
+sys.path.insert(0, str(PROJECT / 'src'))
+from triton_ops_lab.resource_audit import sanitizer_result
+
+def run_standalone_san(pybin, tag):
+    san = shutil.which('compute-sanitizer') or next((str(p) for p in sorted(Path('/usr/local').glob('cuda*/bin/compute-sanitizer'), reverse=True) if p.is_file()), None)
+    if not san:
+        return {'status': 'missing_tool'}
+    print(f'=== STANDALONE SANITIZER ({tag}) ===', flush=True)
+    cmd = [san, '--tool', 'memcheck', '--target-processes', 'application-only', '--print-limit', '10', '--error-exitcode', '1', str(pybin), '-u', '-m', 'pytest', 'tests/test_phase11.py', '-m', 'gpu', '-v']
+    p = subprocess.Popen(cmd, cwd=PROJECT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    lines = []
+    for line in p.stdout:
+        lines.append(line)
+        if any(tok in line for tok in ('PASSED', 'FAILED', 'ERROR', 'Invalid', 'passed in', 'ERROR SUMMARY')):
+            print(line, end='', flush=True)
+    rc = p.wait()
+    out = ''.join(lines)
+    res = sanitizer_result(rc, out)
+    if res.get('status') != 'passed':
+        res['stdout_excerpt'] = out[-3000:]
+    print(f'=== SANITIZER ({tag}) RESULT ===', json.dumps(res), flush=True)
+    return res
+
+run('phase11-hardening-triton340',['uv','run','--frozen','python','-u','scripts/phase11_hardening_verify.py','--tag','a100-triton340','--skip-sanitizer','--check-perf'],allowed=(0,1),stream=True)
+s34_path = sorted(OUTPUT.glob('*a100-triton340*/phase11-hardening-summary.json'))[-1]
+d34 = json.loads(s34_path.read_text())
+d34['sanitizer'] = run_standalone_san(PROJECT / '.venv/bin/python', 'triton340')
+d34['all_gates_passed'] = bool(d34['all_gates_passed'] and d34['sanitizer'].get('status') == 'passed')
+s34_path.write_text(json.dumps(d34, indent=2))
+print('=== PHASE11 TRITON 3.4.0 SUMMARY ===', json.dumps({k: d34[k] for k in ('device_profile','smoke_passed','smoke_total','ir_gate_totals','sanitizer','perf_spotcheck','all_gates_passed')}, indent=2), flush=True)
+
+if Path('/content/venv-triton39/bin/python').exists():
+    run('install-editable-triton39',['uv','pip','install','--python','/content/venv-triton39/bin/python','--no-deps','-e','.'])
+    run('phase11-hardening-triton39',['/content/venv-triton39/bin/python','-u','scripts/phase11_hardening_verify.py','--tag','a100-triton39','--skip-sanitizer','--check-perf'],allowed=(0,1),stream=True)
+    s39_path = sorted(OUTPUT.glob('*a100-triton39*/phase11-hardening-summary.json'))[-1]
+    d39 = json.loads(s39_path.read_text())
+    d39['sanitizer'] = run_standalone_san('/content/venv-triton39/bin/python', 'triton39')
+    d39['all_gates_passed'] = bool(d39['all_gates_passed'] and d39['sanitizer'].get('status') == 'passed')
+    s39_path.write_text(json.dumps(d39, indent=2))
+    print('=== PHASE11 TRITON 3.9.0 SUMMARY ===', json.dumps({k: d39[k] for k in ('device_profile','smoke_passed','smoke_total','ir_gate_totals','sanitizer','perf_spotcheck','all_gates_passed')}, indent=2), flush=True)
+
+print('PHASE11_HARDENING_COMPLETE', flush=True)
+"""
+        compile(source, "phase11-hardening-cell", "exec")
+        cells[-1]["source"] = source.splitlines(True)
+        cells[0]["source"] = [
+            f"# Triton Phase 11 P0 Safety, Correctness & Architecture Hardening (A100 High-RAM) · {commit[:7]}\n",
+            "Locked PyTorch 2.8.0 + Triton 3.4.0. Verifies DeviceProfile hardware gating, C++ CUBIN "
+            "launcher hardening (multi-stream scratch isolation, dtype/arity/int32 guards, CUDA-Graph-safe "
+            "eviction), attention_bwd D=128 causal fix, zero-sync CUDA Graph MoE alignment, V=152K/256K "
+            "sampling + pure Top-P + NaN safety, FP8 emul NaN/-0.0 bit-exactness, swiglu_packed M>65535, "
+            "Gemma-3 QK-Norm weight_offset=1.0, targeted IR/SASS gates, and compute-sanitizer memcheck.\n",
         ]
     if suite in {
         "study-development",
@@ -316,14 +465,19 @@ files.download(archive)
 """,
     )
     notebook = path / f"triton-{suite}-{commit[:7]}.ipynb"
+    nb_meta: dict = {
+        "kernelspec": {"display_name": "Python 3", "name": "python3"},
+        "accelerator": "GPU",
+    }
+    if suite in {"phase8-frontier", "phase9-sota"}:
+        nb_meta["colab"] = {"gpuType": "L4"}
+    elif suite == "phase11-hardening":
+        nb_meta["colab"] = {"gpuType": "A100"}
     write_json(
         notebook,
         dict(
             cells=cells,
-            metadata={
-                "kernelspec": {"display_name": "Python 3", "name": "python3"},
-                "accelerator": "GPU",
-            },
+            metadata=nb_meta,
             nbformat=4,
             nbformat_minor=5,
         ),
@@ -357,6 +511,10 @@ if __name__ == "__main__":
             "phase4-verify",
             "phase5-e2e",
             "phase6-sota",
+            "phase7-sota",
+            "phase8-frontier",
+            "phase9-sota",
+            "phase11-hardening",
             "study-development",
             "study-evaluation",
             "study-replication",

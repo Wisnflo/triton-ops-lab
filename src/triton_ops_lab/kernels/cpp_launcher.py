@@ -30,6 +30,111 @@ from .launch import (
 
 _EXT_CACHE = None
 _EXT_ERROR = None
+_FAST_CUBIN_CACHE: dict = {}
+_RETIRED_CUBINS: list = []
+_FAST_CUBIN_HITS = 0
+_FAST_CUBIN_MISSES = 0
+_FAST_CUBIN_MAX_ENTRIES = 4096
+_SCRATCH_CACHE: dict = {}
+_SCRATCH_VIEW_CACHE: dict = {}
+_SCRATCH_MAX_STREAMS_PER_TAG = 16
+_RAW_STREAM_FN = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+_IS_CAPTURING_FN = getattr(torch.cuda, "is_current_stream_capturing", None)
+_OS_ENVIRON = os.environ
+
+
+def _resolve_device_index(device) -> int:
+    if isinstance(device, int) and not isinstance(device, bool):
+        return int(device)
+    if isinstance(device, torch.device) and device.type == "cuda":
+        if device.index is not None:
+            return int(device.index)
+        if torch.cuda.is_available():
+            return int(torch.cuda.current_device())
+    return 0
+
+
+def current_cuda_stream_ptr(dev_idx: int = 0) -> int:
+    """Return raw CUstream handle (~0.3us vs ~8us for torch.cuda.current_stream())."""
+    if _RAW_STREAM_FN is not None and dev_idx >= 0:
+        return int(_RAW_STREAM_FN(dev_idx))
+    return int(torch.cuda.current_stream(device=dev_idx).cuda_stream)
+
+
+def get_scratch_tensor(tag: str, shape: tuple[int, ...], device, dtype) -> torch.Tensor:
+    """Return a reusable per-(device, stream) scratch buffer (fresh during CUDA Graph capture)."""
+    if _IS_CAPTURING_FN is not None and _IS_CAPTURING_FN():
+        return torch.empty(shape, device=device, dtype=dtype)
+    dev_idx = _resolve_device_index(device)
+    stream_ptr = current_cuda_stream_ptr(dev_idx)
+    vkey = (tag, dev_idx, stream_ptr, dtype, shape)
+    view = _SCRATCH_VIEW_CACHE.get(vkey)
+    if view is not None:
+        return view
+    key = (tag, dev_idx, stream_ptr, dtype)
+    need = 1
+    for dim in shape:
+        need *= dim
+    buf = _SCRATCH_CACHE.get(key)
+    if buf is None or buf.numel() < need:
+        # Cap distinct stream buckets per (tag, dev_idx, dtype) so ephemeral streams do not leak VRAM.
+        if buf is None:
+            same_bucket = [k for k in _SCRATCH_CACHE if k[0] == tag and k[1] == dev_idx and k[3] == dtype]
+            if len(same_bucket) >= _SCRATCH_MAX_STREAMS_PER_TAG:
+                drop_k = same_bucket[0]
+                del _SCRATCH_CACHE[drop_k]
+                for old_v in [vk for vk in _SCRATCH_VIEW_CACHE if vk[:4] == drop_k]:
+                    del _SCRATCH_VIEW_CACHE[old_v]
+        buf = torch.empty((need,), device=device, dtype=dtype)
+        _SCRATCH_CACHE[key] = buf
+        # Invalidate older smaller views for this backing (tag, device, stream, dtype).
+        for old_k in [k for k in _SCRATCH_VIEW_CACHE if k[:4] == key]:
+            del _SCRATCH_VIEW_CACHE[old_k]
+    view = buf[:need].view(shape)
+    _SCRATCH_VIEW_CACHE[vkey] = view
+    return view
+
+
+def f32_to_u64(val: float) -> int:
+    """Pack a Python float as IEEE-754 float32 bits in the low 32 bits of a u64 slot."""
+    return struct.unpack("<I", struct.pack("<f", float(val)))[0]
+
+
+def f64_to_u64(val: float) -> int:
+    """Pack a Python float as IEEE-754 float64 bits in a u64 slot."""
+    return struct.unpack("<Q", struct.pack("<d", float(val)))[0]
+
+
+def clear_fast_cubin_cache(*, unload_modules: bool = False) -> None:
+    """Clear the automatic C++ CUBIN v3 fast-dispatch cache and scratch buffers.
+
+    By default keeps loaded ``CUmodule`` handles alive in ``_RETIRED_CUBINS`` so any
+    previously captured CUDA Graphs remain safe to replay. Pass ``unload_modules=True``
+    only after synchronizing and destroying live CUDA Graphs.
+    """
+    global _FAST_CUBIN_HITS, _FAST_CUBIN_MISSES
+    if not unload_modules and _FAST_CUBIN_CACHE:
+        _RETIRED_CUBINS.extend(_FAST_CUBIN_CACHE.values())
+    _FAST_CUBIN_CACHE.clear()
+    _SCRATCH_CACHE.clear()
+    _SCRATCH_VIEW_CACHE.clear()
+    if unload_modules:
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        _RETIRED_CUBINS.clear()
+    _FAST_CUBIN_HITS = 0
+    _FAST_CUBIN_MISSES = 0
+
+
+def fast_cubin_cache_stats() -> dict[str, int]:
+    """Return hit/miss/entry statistics for the automatic C++ CUBIN v3 fast-dispatch cache."""
+    return {
+        "hits": _FAST_CUBIN_HITS,
+        "misses": _FAST_CUBIN_MISSES,
+        "entries": len(_FAST_CUBIN_CACHE),
+        "retired": len(_RETIRED_CUBINS),
+        "max_entries": _FAST_CUBIN_MAX_ENTRIES,
+    }
 
 
 class CppLauncherUnavailable(RuntimeError):
@@ -110,16 +215,28 @@ def build_arg_spec(jit_fn, compiled, full_args, out_index):
         ptx_ty = ptx_params[pos] if pos < len(ptx_params) else None
         slots.extend(_pack_slot(full_args[arg_idx], ptx_ty))
 
+    target_device = None
+    for a in full_args:
+        if isinstance(a, torch.Tensor) and a.is_cuda:
+            target_device = a.device
+            break
+    dev_idx = _resolve_device_index(target_device) if target_device is not None else -1
+
     # Triton 3.4+ may append 1 or 2 trailing u64 scratch pointers (global_scratch,
     # profile_scratch) to the CUBIN entry signature.
     extra_params = max(0, len(ptx_params) - len(rt_indices))
     scratch_tensors = []
-    for extra_i in range(extra_params):
-        scratch_size = (
-            meta["global_scratch_size"] if extra_i == 0 else meta["profile_scratch_size"]
-        )
+    if extra_params == 1:
+        scratch_sizes = [meta["global_scratch_size"] or meta["profile_scratch_size"]]
+    else:
+        scratch_sizes = [
+            meta["global_scratch_size"] if i == 0 else meta["profile_scratch_size"]
+            for i in range(extra_params)
+        ]
+    for scratch_size in scratch_sizes:
         if scratch_size > 0 and torch.cuda.is_available():
-            buf = torch.empty((scratch_size,), device="cuda", dtype=torch.uint8)
+            alloc_dev = target_device if target_device is not None else torch.device("cuda")
+            buf = torch.empty((scratch_size,), device=alloc_dev, dtype=torch.uint8)
             scratch_tensors.append(buf)
             slots.extend(struct.pack("<Q", int(buf.data_ptr())))
         else:
@@ -135,6 +252,7 @@ def build_arg_spec(jit_fn, compiled, full_args, out_index):
         "arg_slots_bytes": bytes(slots),
         "out_slot": out_slot,
         "scratch_tensors": scratch_tensors,
+        "device_index": dev_idx,
     }
 
 
@@ -240,6 +358,7 @@ def wrap_compiled_with_cpp(compiled_launcher):
     if not spec["cubin"]:
         raise CppLauncherUnavailable("CompiledKernel did not expose a CUBIN binary")
     block_x = int(spec["num_warps"]) * 32
+    dev_idx = int(spec.get("device_index", -1))
     cpp_kernel = ext.CubinKernel(
         spec["cubin"],
         spec["func_name"],
@@ -250,14 +369,17 @@ def wrap_compiled_with_cpp(compiled_launcher):
         int(spec["shared"]),
         spec["arg_slots_bytes"],
         int(spec["out_slot"]),
+        dev_idx,
     )
-    current_stream = torch.cuda.current_stream
     scratch_keepalive = spec["scratch_tensors"]
+    if scratch_keepalive and hasattr(cpp_kernel, "set_keepalive"):
+        cpp_kernel.set_keepalive(tuple(scratch_keepalive))
+    stream_dev = dev_idx if dev_idx >= 0 else 0
 
     if compiled_launcher.out_index is None:
 
         def launch_fixed():
-            cpp_kernel.launch_fixed(current_stream().cuda_stream)
+            cpp_kernel.launch_fixed(current_cuda_stream_ptr(stream_dev))
 
         launch_fixed.compiled = compiled
         launch_fixed.cpp_kernel = cpp_kernel
@@ -266,7 +388,7 @@ def wrap_compiled_with_cpp(compiled_launcher):
         return launch_fixed
 
     def launch_out(out):
-        cpp_kernel.launch_with_out(out.data_ptr(), current_stream().cuda_stream)
+        cpp_kernel.launch_with_out(out.data_ptr(), current_cuda_stream_ptr(stream_dev))
         return out
 
     launch_out.compiled = compiled
@@ -543,6 +665,7 @@ class DynamicGQADecodeCppDispatcher:
     """
 
     def __init__(self, *, config=None, max_entries: int = 64) -> None:
+        self.explicit_config = dict(config) if config is not None else None
         self.config = dict(config or {"bm": 32, "bn": 32, "warps": 4, "stages": 2})
         self.cache = ShapeKeyedCubinCache(max_entries=max_entries)
 
@@ -551,15 +674,126 @@ class DynamicGQADecodeCppDispatcher:
 
         import triton
 
-        from .gqa import LOG2E, _gqa_attention
-        from .launch import has_approx_fdiv
+        from .gqa import LOG2E, _gqa_attention, _gqa_decode_grouped_stage1
+        from .launch import device_sm_count, has_approx_fdiv
+        from .serving_attention import _decode_splitkv_reduce, choose_decode_splits
 
         b, h_q, n_q, d = q.shape
-        h_kv, n_kv = k.shape[1], k.shape[2]
+        h_kv, max_kv = k.shape[1], k.shape[2]
         group_size = h_q // h_kv
         qk_scale = (1.0 / math.sqrt(d)) * LOG2E
         approx_fdiv = has_approx_fdiv()
         dummy_out = torch.empty((b, h_q, n_q, d), device=q.device, dtype=q.dtype)
+        # Non-div16 warmup_nkv prevents Triton from specializing N_KV % 16 == 0.
+        warmup_nkv = max(3, max_kv if (max_kv != 1 and max_kv % 16 != 0) else max_kv - 1)
+
+        if n_q == 1 and self.explicit_config is None and q.dtype in (torch.float16, torch.bfloat16):
+            bn = 32
+            h_tile = 16
+            num_h_tiles = (group_size + h_tile - 1) // h_tile
+            ns = choose_decode_splits(b, h_kv * num_h_tiles, max(max_kv, 64), bn, device_sm_count(q.device), "auto")
+            ns = max(1, min(ns, 16))
+            write_direct = ns == 1
+            q_3d = q.squeeze(2)
+            out_3d = dummy_out.squeeze(2)
+            o_part = (
+                out_3d
+                if write_direct
+                else torch.empty((b * h_q, ns, d), device=q.device, dtype=torch.float32)
+            )
+            lse_part = (
+                out_3d
+                if write_direct
+                else torch.empty((b * h_q, ns), device=q.device, dtype=torch.float32)
+            )
+            py_s1 = bind_compiled_kernel(
+                _gqa_decode_grouped_stage1,
+                (b * h_kv * num_h_tiles, ns),
+                (
+                    q_3d,
+                    k,
+                    v,
+                    o_part,
+                    lse_part,
+                    out_3d,
+                    h_q,
+                    h_kv,
+                    warmup_nkv,
+                    q_3d.stride(0),
+                    q_3d.stride(1),
+                    q_3d.stride(2),
+                    *k.stride(),
+                    *v.stride(),
+                    out_3d.stride(0),
+                    out_3d.stride(1),
+                    out_3d.stride(2),
+                    qk_scale,
+                    group_size,
+                    h_tile,
+                    num_h_tiles,
+                    bn,
+                    d,
+                    ns,
+                    write_direct,
+                ),
+                num_warps=4,
+                num_stages=2,
+                label="gqa-dynamic-decode-grp-s1",
+                out_index=None,
+            )
+            w1 = wrap_compiled_with_cpp(py_s1)
+            rt1 = runtime_arg_indices(
+                _gqa_decode_grouped_stage1, py_s1.compiled, len(py_s1.full_args)
+            )
+            s1_q, s1_k, s1_v, s1_nkv = rt1.index(0), rt1.index(1), rt1.index(2), rt1.index(8)
+            if write_direct:
+                s1_out = rt1.index(5)
+                return {
+                    "mode": "single",
+                    "cpp_wrap": w1,
+                    "cpp_kernel": w1.cpp_kernel,
+                    "compiled": w1.compiled,
+                    "slots": (s1_q, s1_k, s1_v, s1_out, s1_nkv),
+                }
+            split_pad = triton.next_power_of_2(ns)
+            py_s2 = bind_compiled_kernel(
+                _decode_splitkv_reduce,
+                (b * h_q,),
+                (
+                    o_part,
+                    lse_part,
+                    out_3d,
+                    h_q,
+                    out_3d.stride(0),
+                    out_3d.stride(1),
+                    out_3d.stride(2),
+                    d,
+                    ns,
+                    split_pad,
+                    approx_fdiv,
+                ),
+                num_warps=4,
+                num_stages=2,
+                label="gqa-dynamic-decode-grp-s2",
+                out_index=None,
+            )
+            w2 = wrap_compiled_with_cpp(py_s2)
+            rt2 = runtime_arg_indices(_decode_splitkv_reduce, py_s2.compiled, len(py_s2.full_args))
+            s2_out = rt2.index(2)
+            ext = ensure_extension()
+            seq = ext.CubinSequence([w1.cpp_kernel, w2.cpp_kernel])
+            return {
+                "mode": "split_seq",
+                "seq": seq,
+                "keepalive": (w1, w2, o_part, lse_part),
+                "compiled": w1.compiled,
+                "s1_q": s1_q,
+                "s1_k": s1_k,
+                "s1_v": s1_v,
+                "s1_nkv": s1_nkv,
+                "s2_out": s2_out,
+            }
+
         py_launcher = bind_compiled_kernel(
             _gqa_attention,
             (triton.cdiv(n_q, self.config["bm"]), b * h_q),
@@ -570,7 +804,7 @@ class DynamicGQADecodeCppDispatcher:
                 dummy_out,
                 h_q,
                 n_q,
-                n_kv,
+                warmup_nkv,
                 *q.stride(),
                 *k.stride(),
                 *v.stride(),
@@ -591,13 +825,13 @@ class DynamicGQADecodeCppDispatcher:
         )
         cpp_wrap = wrap_compiled_with_cpp(py_launcher)
         rt = runtime_arg_indices(_gqa_attention, py_launcher.compiled, len(py_launcher.full_args))
-        # Map full_args indices (0=Q, 1=K, 2=V, 3=Out, 6=N_KV) to packed runtime slot indices.
         slot_q = rt.index(0)
         slot_k = rt.index(1)
         slot_v = rt.index(2)
         slot_out = rt.index(3)
         slot_nkv = rt.index(6)
         return {
+            "mode": "single",
             "cpp_wrap": cpp_wrap,
             "cpp_kernel": cpp_wrap.cpp_kernel,
             "compiled": cpp_wrap.compiled,
@@ -609,13 +843,18 @@ class DynamicGQADecodeCppDispatcher:
         h_kv = k.shape[1]
         n_kv = int(k.shape[2] if seq_len_kv is None else seq_len_kv)
         out_buf = torch.empty((b, h_q, n_q, d), device=q.device, dtype=q.dtype) if out is None else out
+        dev_idx = _resolve_device_index(q.device)
         key = (
+            dev_idx,
             b,
             h_q,
             h_kv,
             n_q,
             d,
             q.dtype,
+            k.dtype,
+            v.dtype,
+            out_buf.dtype,
             q.stride(),
             k.stride(),
             v.stride(),
@@ -623,11 +862,24 @@ class DynamicGQADecodeCppDispatcher:
             bool(causal),
         )
         entry = self.cache.get_or_build(key, lambda: self._build_entry(q, k, v, bool(causal)))
-        entry["cpp_kernel"].launch_with_ptrs(
-            entry["slots"],
-            (q.data_ptr(), k.data_ptr(), v.data_ptr(), out_buf.data_ptr(), n_kv),
-            torch.cuda.current_stream().cuda_stream,
-        )
+        stream_ptr = current_cuda_stream_ptr(dev_idx)
+        if entry["mode"] == "split_seq":
+            entry["seq"].launch_all_with_updates(
+                (
+                    (0, entry["s1_q"], q.data_ptr()),
+                    (0, entry["s1_k"], k.data_ptr()),
+                    (0, entry["s1_v"], v.data_ptr()),
+                    (0, entry["s1_nkv"], n_kv),
+                    (1, entry["s2_out"], out_buf.data_ptr()),
+                ),
+                stream_ptr,
+            )
+        else:
+            entry["cpp_kernel"].launch_with_ptrs(
+                entry["slots"],
+                (q.data_ptr(), k.data_ptr(), v.data_ptr(), out_buf.data_ptr(), n_kv),
+                stream_ptr,
+            )
         return out_buf
 
 
@@ -635,3 +887,178 @@ def prepare_dynamic_gqa_decode_cpp(*, config=None, max_entries: int = 64):
     """Create a shape-keyed C++ CUBIN v2 dispatcher for dynamic-seq_len GQA decode."""
     ensure_extension()
     return DynamicGQADecodeCppDispatcher(config=config, max_entries=max_entries)
+
+
+def _arg_spec_flags(full_args, rt_indices=None):
+    """Build exact Triton specialization signature (dtype, eq1, div16, align16, int32/64) for safety."""
+    indices = range(len(full_args)) if rt_indices is None else rt_indices
+    flags = []
+    for i in indices:
+        a = full_args[i]
+        if isinstance(a, torch.Tensor):
+            flags.append((a.dtype, (a.data_ptr() & 15) == 0))
+        elif type(a) is int:
+            div_cls = 2 if a == 1 else (1 if (a & 15) == 0 else 0)
+            if -2147483648 <= a <= 2147483647:
+                flags.append(div_cls)
+            elif 0 <= a <= 4294967295:
+                flags.append((div_cls, 1))
+            else:
+                flags.append((div_cls, 2))
+    return tuple(flags)
+
+
+def _pack_runtime_u64(val, kind):
+    if kind == 0:
+        return val.data_ptr()
+    if kind == 1:
+        return int(val)
+    if kind == 2:
+        return f32_to_u64(val)
+    return f64_to_u64(val)
+
+
+def fast_launch_cubin(
+    op_key,
+    jit_fn,
+    grid,
+    full_args,
+    *,
+    num_warps=4,
+    num_stages=2,
+    maxnreg=None,
+    label="fast-cubin",
+):
+    """Transparently dispatch a Triton kernel via cached C++ CUBIN v3 ``fast_dispatch``.
+
+    Returns True if dispatched via C++ CUBIN, or False if bypassed (e.g., when
+    ``TRITON_LAB_CAPTURE_DIR`` is set for PTX/SASS auditing, or when the C++
+    launcher is unavailable on non-Linux/non-CUDA hosts).
+
+    Safety guarantees:
+    - Never runs when ``TRITON_LAB_CAPTURE_DIR`` is set (preserves IR/SASS capture).
+    - Automatically verifies arity, tensor dtypes, ``equal_to_1``, ``divisible_by_16``,
+      16-byte pointer alignment, and 32-bit PTX int ranges inside C++ on every cache hit.
+    - Uses ``jit_fn.warmup`` directly (zero redundant Triton ``loadBinary`` calls).
+    - Switches to the target device's primary CUDA context when needed (multi-GPU safe)
+      and launches on the current CUDA stream (100% CUDA Graph safe).
+    """
+    global _FAST_CUBIN_HITS, _FAST_CUBIN_MISSES
+    env = _OS_ENVIRON
+    if "TRITON_LAB_CAPTURE_DIR" in env:
+        return False
+    if "TRITON_LAB_DISABLE_CPP_FAST_DISPATCH" in env and env["TRITON_LAB_DISABLE_CPP_FAST_DISPATCH"] == "1":
+        return False
+    if _EXT_CACHE is None:
+        if _EXT_ERROR is not None or not is_available():
+            return False
+
+    n_g = len(grid)
+    gx = grid[0]
+    gy = grid[1] if n_g > 1 else 1
+    gz = grid[2] if n_g > 2 else 1
+
+    a0 = full_args[0]
+    if type(a0) is torch.Tensor or isinstance(a0, torch.Tensor):
+        dev_idx = _resolve_device_index(a0.device)
+    else:
+        dev_idx = 0
+        for a in full_args:
+            if isinstance(a, torch.Tensor) and a.is_cuda:
+                dev_idx = _resolve_device_index(a.device)
+                break
+
+    base_key = (op_key, dev_idx, num_warps, num_stages, maxnreg)
+    entry = _FAST_CUBIN_CACHE.get(base_key)
+    stream_ptr = (
+        _RAW_STREAM_FN(dev_idx)
+        if _RAW_STREAM_FN is not None
+        else torch.cuda.current_stream(device=dev_idx).cuda_stream
+    )
+
+    if entry is not None:
+        if entry["cpp_kernel"].fast_dispatch(gx, gy, gz, full_args, stream_ptr):
+            _FAST_CUBIN_HITS += 1
+            return True
+        spec_key = (base_key, len(full_args), _arg_spec_flags(full_args))
+        spec_entry = _FAST_CUBIN_CACHE.get(spec_key)
+        if spec_entry is not None:
+            if spec_entry["cpp_kernel"].fast_dispatch(gx, gy, gz, full_args, stream_ptr):
+                _FAST_CUBIN_HITS += 1
+                return True
+        base_key = spec_key
+
+    if _IS_CAPTURING_FN is not None and _IS_CAPTURING_FN():
+        return False
+
+    _FAST_CUBIN_MISSES += 1
+    grid_3 = (int(gx), int(gy), int(gz))
+    warmup_kwargs = dict(grid=grid_3, num_warps=num_warps, num_stages=num_stages)
+    if maxnreg is not None:
+        warmup_kwargs["maxnreg"] = int(maxnreg)
+    compiled = jit_fn.warmup(*full_args, **warmup_kwargs)
+    spec = build_arg_spec(jit_fn, compiled, full_args, None)
+    if not spec["cubin"]:
+        return False
+    ext = ensure_extension()
+    cpp_kernel = ext.CubinKernel(
+        spec["cubin"],
+        spec["func_name"],
+        grid_3[0],
+        grid_3[1],
+        grid_3[2],
+        int(spec["num_warps"]) * 32,
+        int(spec["shared"]),
+        spec["arg_slots_bytes"],
+        -1,
+        dev_idx,
+    )
+    if spec["scratch_tensors"] and hasattr(cpp_kernel, "set_keepalive"):
+        cpp_kernel.set_keepalive(tuple(spec["scratch_tensors"]))
+    rt_indices = spec["runtime_indices"]
+    ptx_params = spec["ptx_params"]
+    fast_arg_idx = []
+    fast_arg_kind = []
+    fast_arg_dtypes = []
+    for pos, arg_idx in enumerate(rt_indices):
+        a = full_args[arg_idx]
+        ptx_ty = ptx_params[pos] if pos < len(ptx_params) else None
+        fast_arg_idx.append(arg_idx)
+        if isinstance(a, torch.Tensor):
+            kind = 0x80 if (a.data_ptr() & 15) == 0 else 0
+            fast_arg_kind.append(kind)
+            fast_arg_dtypes.append(a.dtype)
+        elif ptx_ty == "f32" or (ptx_ty is None and isinstance(a, float)):
+            fast_arg_kind.append(2)
+            fast_arg_dtypes.append(None)
+        elif ptx_ty == "f64":
+            fast_arg_kind.append(3)
+            fast_arg_dtypes.append(None)
+        else:
+            kind = 0x41 if (type(a) is int and (a & 15) == 0) else 1
+            if ptx_ty in {"s32", "i32"}:
+                kind |= 0x20
+            elif ptx_ty in {"u32", "b32"}:
+                kind |= 0x10
+            fast_arg_kind.append(kind)
+            fast_arg_dtypes.append(None)
+
+    rt_set = set(rt_indices)
+    eq1_indices = tuple(
+        i for i, a in enumerate(full_args) if i not in rt_set and type(a) is int and a == 1
+    )
+    cpp_kernel.set_fast_meta(
+        fast_arg_idx, fast_arg_kind, eq1_indices, len(full_args), fast_arg_dtypes
+    )
+
+    entry = {
+        "cpp_kernel": cpp_kernel,
+        "compiled": compiled,
+        "scratch": spec["scratch_tensors"],
+    }
+    if len(_FAST_CUBIN_CACHE) >= _FAST_CUBIN_MAX_ENTRIES:
+        oldest = next(iter(_FAST_CUBIN_CACHE))
+        _RETIRED_CUBINS.append(_FAST_CUBIN_CACHE.pop(oldest))
+    _FAST_CUBIN_CACHE[base_key] = entry
+    cpp_kernel.launch_fixed(stream_ptr)
+    return True

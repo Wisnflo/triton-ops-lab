@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-triton-ops-lab"
+version = "0.1.0"
+description = "Out-of-tree vLLM V1 Attention Backend plugin powered by triton_ops_lab (SM80 zero-I2F FP8 KV + Wave-Quantized Split-KV)"
+requires-python = ">=3.10"
+
+[project.entry-points."vllm.general_plugins"]
+triton_ops_lab = "vllm_triton_ops_lab:register"
+
+[tool.setuptools.packages.find]
+include = ["vllm_triton_ops_lab*"]

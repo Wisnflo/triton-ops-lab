@@ -14,7 +14,25 @@ from .hf_patch import (
     GQATransformerBlock,
     StaticKVCache,
     patch_hf_model,
+    prepare_gqa_lm_decode_cpp,
+    prepare_gqa_lm_prefill_cpp,
+    prepare_mla_lm_decode_cpp,
     unpatch_hf_model,
+)
+from .real_llm import (
+    PagedFP8KVCache,
+    RealHFConfig,
+    TritonCausalLMEngine,
+    extract_hf_rope_tables,
+    hf_fused_causal_lm_loss,
+    prepare_real_llm_decode_cpp,
+    prepare_real_llm_paged_fp8_decode_cpp,
+    unpack_awq_gemm_to_marlin,
+)
+from .real_moe import (
+    PagedKVCache,
+    RealMoEConfig,
+    TritonMoECausalLMEngine,
 )
 from .serving_backend import (
     AttentionMetadata,
@@ -22,6 +40,7 @@ from .serving_backend import (
     TritonOpsLabAttentionImpl,
     prepare_gqa_decode_cpp,
 )
+from .vllm_plugin import register as register_vllm_plugin
 
 __all__ = [
     "AttentionMetadata",
@@ -36,10 +55,25 @@ __all__ = [
     "GQALM",
     "GQATransformerBlock",
     "GQA_PRESETS",
+    "PagedFP8KVCache",
+    "PagedKVCache",
+    "RealHFConfig",
+    "RealMoEConfig",
     "StaticKVCache",
+    "TritonCausalLMEngine",
+    "TritonMoECausalLMEngine",
     "TritonOpsLabAttentionBackend",
     "TritonOpsLabAttentionImpl",
+    "extract_hf_rope_tables",
+    "hf_fused_causal_lm_loss",
     "patch_hf_model",
     "prepare_gqa_decode_cpp",
+    "prepare_gqa_lm_decode_cpp",
+    "prepare_gqa_lm_prefill_cpp",
+    "prepare_mla_lm_decode_cpp",
+    "prepare_real_llm_decode_cpp",
+    "prepare_real_llm_paged_fp8_decode_cpp",
+    "register_vllm_plugin",
+    "unpack_awq_gemm_to_marlin",
     "unpatch_hf_model",
 ]

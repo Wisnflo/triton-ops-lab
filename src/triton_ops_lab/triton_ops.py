@@ -769,9 +769,10 @@ def triton_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     u_c = up.contiguous()
     out = torch.empty_like(g_c)
     size = g_c.numel()
-    block = 1024
+    block = 2048 if size >= 8192 else 1024
+    warps = 8 if block >= 2048 else 4
     wrap_triton(_swiglu_fwd)[(triton.cdiv(size, block),)](
-        g_c, u_c, out, size, block, num_warps=4, num_stages=2
+        g_c, u_c, out, size, block, num_warps=warps, num_stages=2
     )
     return out
 
@@ -804,7 +805,7 @@ triton_swiglu.register_autograd(
 def triton_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     import triton
 
-    from .kernels.rope import _rope_kernel
+    from .kernels.rope import _choose_rope_block_n, _rope_kernel
 
     b, h, n, d = x.shape
     half_d = d // 2
@@ -812,7 +813,9 @@ def triton_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.
     sin_2d = sin[:n, :half_d].contiguous()
     out = torch.empty((b, h, n, d), device=x.device, dtype=x.dtype)
     block_hd = max(16, triton.next_power_of_2(half_d))
-    wrap_triton(_rope_kernel)[(n, b * h)](
+    block_n = _choose_rope_block_n(n, block_hd)
+    warps = 2 if (block_n * block_hd <= 512) else 4
+    wrap_triton(_rope_kernel)[(triton.cdiv(n, block_n), b * h)](
         x,
         cos_2d,
         sin_2d,
@@ -832,9 +835,10 @@ def triton_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.
         out.stride(2),
         out.stride(3),
         half_d,
+        block_n,
         block_hd,
         False,
-        num_warps=4,
+        num_warps=warps,
         num_stages=2,
     )
     return out

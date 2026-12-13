@@ -1,4 +1,4 @@
-"""Phase 6 SOTA Frontier Push tests: CPU contracts/oracles/schemas + @pytest.mark.gpu verification.
+"""Phase 6 serving attention, FP8 GEMM, and LLM fused ops tests: CPU contracts/oracles/schemas + @pytest.mark.gpu verification.
 
 Covers all 4 tracks:
 1. Production Serving Attention: Paged KV (block_size in {16,32,64}), Split-KV Decode,

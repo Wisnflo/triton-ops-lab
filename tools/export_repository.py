@@ -18,7 +18,19 @@ ROOT_FILES = {
     "LICENSE",
     "NOTICE",
 }
-SOURCE_DIRS = {"src", "scripts", "tests", "configs", "docs", "envs", "notebooks", "tools", ".github"}
+SOURCE_DIRS = {
+    "src",
+    "scripts",
+    "tests",
+    "configs",
+    "docs",
+    "envs",
+    "notebooks",
+    "plugins",
+    "tools",
+    ".github",
+}
+STATIC_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 PRIVATE_SUFFIXES = {
     ".zip",
     ".bundle",
@@ -68,6 +80,12 @@ def validate_file(name, raw):
         or path.name.startswith(".env")
     ):
         raise ValueError(f"Private or unapproved export path: {name}")
+    if (
+        len(path.parts) >= 2
+        and path.parts[:2] == ("docs", "assets")
+        and path.suffix.lower() in STATIC_IMAGE_SUFFIXES
+    ):
+        return
     text = raw.decode("utf-8")
     for label, pattern in PATTERNS.items():
         for match in pattern.finditer(text):

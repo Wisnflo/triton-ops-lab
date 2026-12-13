@@ -7,6 +7,7 @@ from triton.language.extra.cuda import libdevice
 
 from ..contracts import BoundTensorGuard
 from .capture import capture
+from .cpp_launcher import fast_launch_cubin
 from .launch import bind_compiled_kernel
 from .matmul import _gelu_act
 
@@ -136,9 +137,12 @@ def layernorm(x, weight=None, bias=None, eps=1e-5):
     out_2d = torch.empty_like(x_2d)
     block_d = max(16, triton.next_power_of_2(d))
     warps = _choose_warps(block_d)
-    w_ptr = weight if weight is not None else x_2d
-    b_ptr = bias if bias is not None else x_2d
-    compiled = _layernorm[(n,)](
+    has_w = weight is not None
+    has_b = bias is not None
+    w_ptr = weight if has_w else x_2d
+    b_ptr = bias if has_b else x_2d
+    grid = (n,)
+    args = (
         x_2d,
         w_ptr,
         b_ptr,
@@ -148,13 +152,14 @@ def layernorm(x, weight=None, bias=None, eps=1e-5):
         x_2d.stride(0),
         out_2d.stride(0),
         float(eps),
-        weight is not None,
-        bias is not None,
+        has_w,
+        has_b,
         block_d,
-        num_warps=warps,
-        num_stages=2,
     )
-    capture(compiled, "layernorm")
+    key = ("layernorm_fwd", x_2d.dtype, w_ptr.dtype, b_ptr.dtype, out_2d.dtype, has_w, has_b, block_d)
+    if not fast_launch_cubin(key, _layernorm, grid, args, num_warps=warps, num_stages=2, label="layernorm"):
+        compiled = _layernorm[grid](*args, num_warps=warps, num_stages=2)
+        capture(compiled, "layernorm")
     return out_2d.view(orig_shape)
 
 
@@ -250,9 +255,12 @@ def residual_layernorm(x, residual, weight=None, bias=None, eps=1e-5):
     h_2d = torch.empty_like(x_2d)
     block_d = max(16, triton.next_power_of_2(d))
     warps = _choose_warps(block_d)
-    w_ptr = weight if weight is not None else x_2d
-    b_ptr = bias if bias is not None else x_2d
-    compiled = _residual_layernorm[(n,)](
+    has_w = weight is not None
+    has_b = bias is not None
+    w_ptr = weight if has_w else x_2d
+    b_ptr = bias if has_b else x_2d
+    grid = (n,)
+    args = (
         x_2d,
         r_2d,
         w_ptr,
@@ -266,14 +274,64 @@ def residual_layernorm(x, residual, weight=None, bias=None, eps=1e-5):
         out_2d.stride(0),
         h_2d.stride(0),
         float(eps),
-        weight is not None,
-        bias is not None,
+        has_w,
+        has_b,
         block_d,
+    )
+    key = (
+        "residual_layernorm_fwd",
+        x_2d.dtype,
+        r_2d.dtype,
+        w_ptr.dtype,
+        b_ptr.dtype,
+        out_2d.dtype,
+        has_w,
+        has_b,
+        block_d,
+    )
+    if not fast_launch_cubin(
+        key, _residual_layernorm, grid, args, num_warps=warps, num_stages=2, label="residual-layernorm"
+    ):
+        compiled = _residual_layernorm[grid](*args, num_warps=warps, num_stages=2)
+        capture(compiled, "residual-layernorm")
+    return out_2d.view(orig_shape), h_2d.view(orig_shape)
+
+
+def bind_residual_layernorm_fixed_out(x_2d, r_2d, out_2d, h_2d, weight=None, bias=None, eps=1e-5):
+    """Pre-bind 2D Residual+LayerNorm writing into fixed scratch tensors."""
+    n, d = x_2d.shape
+    block_d = max(16, triton.next_power_of_2(d))
+    warps = _choose_warps(block_d)
+    has_w = weight is not None
+    has_b = bias is not None
+    w_ptr = weight if has_w else x_2d
+    b_ptr = bias if has_b else x_2d
+    return bind_compiled_kernel(
+        _residual_layernorm,
+        (n,),
+        (
+            x_2d,
+            r_2d,
+            w_ptr,
+            b_ptr,
+            out_2d,
+            h_2d,
+            n,
+            d,
+            x_2d.stride(0),
+            r_2d.stride(0),
+            out_2d.stride(0),
+            h_2d.stride(0),
+            float(eps),
+            has_w,
+            has_b,
+            block_d,
+        ),
         num_warps=warps,
         num_stages=2,
+        label="residual-layernorm-fixed",
+        out_index=None,
     )
-    capture(compiled, "residual-layernorm")
-    return out_2d.view(orig_shape), h_2d.view(orig_shape)
 
 
 def prepare_residual_layernorm(x, residual, weight=None, bias=None, eps=1e-5):
